@@ -122,5 +122,11 @@
       "name": "Refresh",
       "description": "Re-read groups, players and delays from Music Assistant."
     }
+  },
+  "issues": {
+    "delay_unsupported": {
+      "title": "Some Sendspin players have no sync delay",
+      "description": "These players are online but Music Assistant does not offer a sync delay for them: {players}. Update the Sendspin client on the device (it must support output delay) and Music Assistant. Their delay entities stay unavailable until then."
+    }
   }
 }

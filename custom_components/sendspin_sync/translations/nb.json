@@ -122,5 +122,11 @@
       "name": "Oppdater",
       "description": "Leser grupper, spillere og forsinkelser fra Music Assistant på nytt."
     }
+  },
+  "issues": {
+    "delay_unsupported": {
+      "title": "Noen Sendspin-spillere mangler synkforsinkelse",
+      "description": "Disse spillerne er tilkoblet, men Music Assistant tilbyr ikke synkforsinkelse for dem: {players}. Oppdater Sendspin-klienten på enheten (den må støtte utgangsforsinkelse) og Music Assistant. Forsinkelsesentitetene er utilgjengelige til da."
+    }
   }
 }

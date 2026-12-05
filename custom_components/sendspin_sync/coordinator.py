@@ -10,6 +10,7 @@ from datetime import timedelta
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL, DOMAIN
@@ -67,4 +68,22 @@ class SendspinSyncCoordinator(DataUpdateCoordinator[SyncData]):
             raise ConfigEntryAuthFailed("Music Assistant rejected the token") from err
         except MaError as err:
             raise UpdateFailed(f"Music Assistant: {err}") from err
+        self._update_unsupported_issue(players)
         return SyncData(groups=groups, players=players)
+
+    def _update_unsupported_issue(self, players: dict[str, SendspinPlayer]) -> None:
+        """Raise a repair issue for online players that do not offer a delay."""
+        names = sorted(p.name for p in players.values() if p.delay_status == "unsupported")
+        if not names:
+            ir.async_delete_issue(self.hass, DOMAIN, "delay_unsupported")
+            return
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            "delay_unsupported",
+            is_fixable=False,
+            is_persistent=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="delay_unsupported",
+            translation_placeholders={"players": ", ".join(names)},
+        )
