@@ -29,9 +29,9 @@ async def ma():
 
 
 def test_login_url_carries_return_url_with_state():
-    ret = callback_url("http://192.168.1.5:8123/", "abc/=")
-    assert ret == "http://192.168.1.5:8123/api/sendspin_sync/auth/callback?state=abc%2F%3D"
-    url = urlparse(login_url("http://192.168.1.5:8095/", ret))
+    ret = callback_url("http://172.31.255.5:8123/", "abc/=")
+    assert ret == "http://172.31.255.5:8123/api/sendspin_sync/auth/callback?state=abc%2F%3D"
+    url = urlparse(login_url("http://172.31.255.5:8095/", ret))
     assert url.path == "/login"
     query = parse_qs(url.query)
     assert query["return_url"] == [ret]
@@ -40,7 +40,7 @@ def test_login_url_carries_return_url_with_state():
 
 def test_redirect_category_mirrors_music_assistant():
     cb = "/api/sendspin_sync/auth/callback?state=x"
-    assert redirect_category("http://192.168.1.5:8123" + cb, None, None) == "trusted"
+    assert redirect_category("http://172.31.255.5:8123" + cb, None, None) == "trusted"
     assert redirect_category("http://localhost:8123" + cb, None, None) == "trusted"
     assert redirect_category("http://homeassistant.local/x", None, None) == "trusted"
     assert redirect_category("https://ha.example.com" + cb, None, None) == "external"
