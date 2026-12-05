@@ -153,6 +153,13 @@ async def main() -> int:
             check(resp.status == 200 and (await resp.read())[:4] == b"RIFF", f"signal {resp.status}")
         async with http.get(f"{HA_URL}/sendspin_sync_static/sendspin-sync-card.js") as resp:
             check(resp.status == 200, f"card js {resp.status}")
+        async with http.get(f"{HA_URL}/api/sendspin_sync/signal/noise.wav?v=x") as resp:
+            body = await resp.read()
+            check(resp.status == 200 and body[:4] == b"RIFF" and len(body) > 10_000_000, f"noise signal {resp.status} {len(body)}")
+        from custom_components.sendspin_sync import _SIGNAL_CACHE, _load_sessions, _store
+        check("noise" in _SIGNAL_CACHE, "noise signal cached with content tag")
+        await _store(hass).async_save({"sessions": [{"id": "s1", "ts": 1.0, "results": []}]})
+        check([x["id"] for x in await _load_sessions(hass)] == ["s1"], "measurement store round trip")
         r = await hass.services.async_call("sendspin_sync", "stop_session", {}, blocking=True, return_response=True)
         check(r["warnings"] == [], f"restore {r}")
         q = fake.queues["syncgroup_one"]

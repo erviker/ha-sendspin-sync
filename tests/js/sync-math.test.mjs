@@ -5,16 +5,12 @@ import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 
 import {
-  Correlator,
-  WORK_RATE,
+  aggregate,
   fft,
-  measureWindow,
   parseWav,
   planSequence,
-  prepareReference,
   proposeDelays,
-  resample,
-  selectArrivals,
+  rejectReason,
   unwrapArrival
 } from '../../custom_components/sendspin_sync/frontend/sync-math.js'
 
@@ -108,20 +104,22 @@ test('proposeDelays: a member whose recordings disagree is left unchanged', () =
   assert.equal(rows.find((r) => r.id === 'kitchen').proposedMs, 0)
 })
 
-test('selectArrivals drops quiet and uncertain windows and unwraps loops', () => {
-  const { arrivals, rejected } = selectArrivals(
-    [
-      { id: 'a', arrivalMs: 1000, confidence: 1.1, rms: 0.05 },
-      { id: 'a', arrivalMs: 1700, confidence: 5, rms: 0.05 },
-      { id: 'b', arrivalMs: 1760, confidence: 4, rms: 0.0001 },
-      { id: 'b', arrivalMs: 1762 - 60000, confidence: 4, rms: 0.05 },
-      { id: 'c', arrivalMs: 1690, confidence: 0, rms: 0 }
-    ],
-    { periodMs: 60000 }
-  )
-  assert.deepEqual(arrivals, { a: [1700], b: [1762] })
-  assert.deepEqual(rejected.map((r) => [r.id, r.reason]), [['a', 'low_confidence'], ['b', 'too_quiet'], ['c', 'too_quiet']])
-  assert.equal(unwrapArrival(61700, 1700, 60000), 1700)
+test('aggregate keeps the agreeing majority and rates quality', () => {
+  const good = aggregate([100.1, 100.3, 99.9, 100.2, 140.0])
+  assert.equal(good.quality, 'good')
+  assert.equal(good.n, 4)
+  assert.ok(Math.abs(good.estimateMs - 100.15) < 0.01)
+  assert.equal(aggregate([100, 450]).quality, 'poor') // no majority
+  assert.equal(aggregate([]).quality, 'poor')
+  assert.equal(aggregate([100, 101.5]).quality, 'ok')
+})
+
+test('rejectReason', () => {
+  const ok = { clipFraction: 0, gatedFraction: 0.1, pnr: 30, psr: 5 }
+  assert.equal(rejectReason(ok), null)
+  assert.equal(rejectReason({ ...ok, clipFraction: 0.01 }), 'clipping')
+  assert.equal(rejectReason({ ...ok, gatedFraction: 0.7 }), 'impulsive')
+  assert.equal(rejectReason({ ...ok, pnr: 4.5 }), 'low_confidence')
 })
 
 test('planSequence is symmetric', () => {
@@ -145,64 +143,4 @@ test('parseWav reads the served measurement signal', () => {
   assert.equal(wav.samples.length, 60 * 16000)
   const peak = wav.samples.reduce((m, v) => Math.max(m, Math.abs(v)), 0)
   assert.ok(peak > 0.3 && peak <= 1)
-})
-
-test('end to end: recovers per-player offsets from a noisy, echoing recording', () => {
-  const wav = parseWav(renderSignal('chirp'))
-  const reference = prepareReference(wav)
-  const recRate = 48000
-  const ref48 = resample(wav.samples, wav.sampleRate, recRate, 7000)
-
-  // Two players heard one at a time: A then B then B then A (symmetric plan).
-  // The recording starts 1.7 s before the stream reaches the phone.
-  const offsets = { a: 1.7234, b: 1.7234 + 0.0617 } // seconds, b is 61.7 ms later
-  const segment = 3.6 // seconds per solo step
-  const settle = 1.0
-  const windowSec = 2.5
-  const plan = planSequence(['a', 'b'])
-  const total = Math.ceil((2 + plan.length * segment) * recRate)
-  const rec = new Float32Array(total)
-  const noise = rng(7)
-  const echo = Math.round(0.0135 * recRate)
-  plan.forEach((id, step) => {
-    const start = Math.round((2 + step * segment) * recRate)
-    const end = Math.round((2 + (step + 1) * segment) * recRate)
-    const shift = Math.round(offsets[id] * recRate)
-    for (let t = start; t < end; t++) {
-      const i = t - shift
-      if (i >= 0 && i < ref48.length) rec[t] += 0.2 * ref48[i]
-      if (i - echo >= 0 && i - echo < ref48.length) rec[t] += 0.12 * ref48[i - echo]
-    }
-  })
-  for (let t = 0; t < total; t++) rec[t] += 0.02 * noise()
-
-  const correlator = new Correlator(reference, WORK_RATE, Math.ceil(windowSec * WORK_RATE) + 16)
-  const arrivals = { a: [], b: [] }
-  plan.forEach((id, step) => {
-    const start = Math.round((2 + step * segment + settle) * recRate)
-    const m = measureWindow(correlator, rec, recRate, start, Math.round(windowSec * recRate))
-    assert.ok(m.confidence > 1.5, `confidence ${m.confidence}`)
-    arrivals[id].push(m.arrivalMs)
-  })
-  for (const id of ['a', 'b']) {
-    for (const ms of arrivals[id]) {
-      assert.ok(Math.abs(ms - offsets[id] * 1000) < 1, `${id}: ${ms} vs ${offsets[id] * 1000}`)
-    }
-  }
-  const { rows } = proposeDelays([
-    { id: 'a', arrivalsMs: arrivals.a, currentDelayMs: 0 },
-    { id: 'b', arrivalsMs: arrivals.b, currentDelayMs: 0 }
-  ])
-  assert.equal(rows.find((r) => r.id === 'a').proposedMs, 0)
-  assert.ok(Math.abs(rows.find((r) => r.id === 'b').proposedMs - 62) <= 1)
-
-  // A window where nothing was heard must be rejected, not averaged in.
-  const silent = new Float32Array(Math.round(windowSec * recRate))
-  const noise2 = rng(11)
-  for (let i = 0; i < silent.length; i++) silent[i] = 0.002 * noise2()
-  const m = measureWindow(correlator, silent, recRate, 0, silent.length)
-  let energy = 0
-  for (const v of silent) energy += v * v
-  const { arrivals: kept } = selectArrivals([{ id: 'a', ...m, rms: Math.sqrt(energy / silent.length) }])
-  assert.deepEqual(kept, {})
 })

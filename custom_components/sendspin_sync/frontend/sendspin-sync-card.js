@@ -1,26 +1,29 @@
 // Sendspin Sync calibration card. Auto-loaded by the sendspin_sync integration.
 import {
-  Correlator,
   WORK_RATE,
-  measureWindow,
+  aggregate,
+  bandLevelDb,
+  expectedPosition,
+  fitDrift,
+  measureWindowAt,
   parseWav,
-  planSequence,
   prepareReference,
-  proposeDelays,
-  selectArrivals
-} from './sync-math.js?v=0.1.1'
+  proposeFromLatencies,
+  rejectReason,
+  solveSessions,
+  unwrapArrival
+} from './sync-math.js?v=0.2.0'
 
 const STRINGS = {
   en: {
     title: 'Sendspin sync',
-    not_configured: 'Sendspin Sync is not set up yet. Add the integration under Settings > Devices & services and enter a Music Assistant token.',
+    not_configured: 'Sendspin Sync is not set up yet. Add the integration under Settings > Devices & services.',
     ma_error: 'Could not read from Music Assistant. Check the integration.',
     no_groups: 'No sync groups found in Music Assistant.',
     group: 'Sync group',
     shared: (name, groups) => `${name} is also in ${groups}. It has one delay for all groups, so a change here affects those groups too.`,
     manual: 'Manual adjustment',
     manual_help: 'Changes apply immediately. A higher value makes the player play earlier (it compensates for its output latency). Use Solo to hear one player at a time.',
-    delay: 'Delay',
     status_unsupported: 'This player does not support a sync delay (older Sendspin client or Music Assistant version).',
     status_offline: 'Player is offline. The delay can be changed when it is connected.',
     status_no_sendspin: 'Not a Sendspin player.',
@@ -28,7 +31,7 @@ const STRINGS = {
     session_help: 'Saves volume, mute and queue for every member, then restores them when you stop.',
     signal: 'Signal',
     sig_clicks: 'Click track',
-    sig_chirp: 'Chirp signal',
+    sig_noise: 'Test noise',
     sig_none: 'None (keep my music)',
     volume: 'Test volume',
     start: 'Start',
@@ -36,43 +39,61 @@ const STRINGS = {
     solo: 'Solo',
     all: 'All',
     running_other: (g) => `A session is running for ${g}.`,
-    measure: 'Measure with microphone',
-    measure_help: 'Stand where you normally listen and hold the phone still. Every speaker in the group must be clearly audible there. Each player is played alone in turn (the others are turned down) while the phone records. Keep the room quiet.',
-    measure_start: 'Start measurement',
-    insecure: 'The microphone needs a secure connection. Open Home Assistant over HTTPS (or the companion app) to measure.',
-    no_mic: 'This browser does not give access to the microphone.',
-    step_ref: 'Loading test signal…',
-    step_mic: 'Requesting microphone…',
-    step_start: 'Starting test signal…',
-    step_solo: (name, i, n) => `Recording ${name} (${i}/${n})…`,
-    step_restore: 'Restoring players…',
-    step_analyse: 'Analysing…',
-    too_quiet: (name) => `A recording of ${name} was too quiet and was ignored. Raise the test volume or move closer.`,
-    low_conf: (name) => `A recording of ${name} was uncertain (echo or noise) and was ignored.`,
-    not_measured: (name) => `${name} could not be measured. Measure again.`,
-    drift: (name, ms) => `${name} gave different results in its two recordings (${ms} ms apart). It was probably not heard clearly, so it is left unchanged. Check that it plays and is audible here, then measure again.`,
-    results: 'Result',
-    col_player: 'Player',
-    col_offset: 'Heard after first',
+    error: 'Error',
+    restore_warn: 'Restore finished with warnings:',
+    // calibration wizard
+    wiz: 'Calibrate speakers',
+    wiz_help: 'Walk to each speaker in turn with the phone. A quiet test noise plays on one speaker at a time. Speakers on other floors are fine.',
+    wiz_pick: 'Speakers to measure',
+    wiz_hist: (d) => `measured ${d}`,
+    wiz_need_two: 'Pick at least two speakers. To re-measure one speaker, also pick one that was measured before.',
+    wiz_long: 'Longer measurement (noisy rooms)',
+    wiz_start: 'Start calibration',
+    wiz_insecure: 'The microphone needs a secure connection. Open Home Assistant over HTTPS (or the companion app) to measure.',
+    wiz_no_mic: 'This browser does not give access to the microphone.',
+    wiz_loading: 'Loading test signal…',
+    wiz_floor: 'Measuring background noise, keep quiet…',
+    wiz_starting: 'Starting test signal…',
+    wiz_floor_value: (db) => `Background noise: ${db} dB`,
+    wiz_go: (name, i, n) => `Speaker ${i} of ${n}: ${name}`,
+    wiz_go_help: 'Go to this speaker and hold the phone about 1 m in front of it, at the same distance for every speaker. Keep the screen on.',
+    wiz_measure: 'Measure',
+    wiz_measuring: (k, n) => `Measuring… ${k} good recordings of ${n}`,
+    wiz_remeasure: 'Measure again',
+    wiz_next: 'Next speaker',
+    wiz_check_first: (name) => `Check ${name} again (recommended)`,
+    wiz_finish: 'Finish',
+    wiz_cancel: 'Cancel',
+    wiz_snr: (db) => `signal ${db} dB above noise`,
+    q_good: 'Good',
+    q_ok: 'OK',
+    q_poor: 'Poor',
+    too_noisy: 'Too much noise or the speaker was not heard. Move closer to the speaker or wait for a quieter moment, then measure again.',
+    rej_clipping: 'too loud (clipping)',
+    rej_impulsive: 'noise bursts',
+    rej_low_confidence: 'not clearly heard',
+    broken: 'The recording was interrupted (screen locked or app in the background). Start again.',
+    summary: 'Result',
+    col_player: 'Speaker',
+    col_quality: 'Quality',
     col_now: 'Now',
     col_new: 'Proposed',
-    spread: (ms) => `Difference between first and last player now: ${ms} ms`,
+    drift: (ppm) => `Phone clock drift ${ppm} ppm (corrected).`,
+    not_linked: (names) => `Not linked to the other speakers: ${names}. Measure them together with at least one of the others.`,
     apply: 'Apply proposal',
     applied: 'Delays saved.',
-    cannot_adjust: (name) => `${name} is late but has no adjustable delay, so it cannot be aligned.`,
-    error: 'Error',
-    restore_warn: 'Restore finished with warnings:'
+    cannot_adjust: (name) => `${name} is late but has no adjustable delay.`,
+    saved: 'Measurements saved. A single speaker can be re-measured later together with any one measured speaker.'
   },
   nb: {
     title: 'Lydsynk',
-    not_configured: 'Sendspin Sync er ikke satt opp ennå. Legg til integrasjonen under Innstillinger > Enheter og tjenester og oppgi et Music Assistant-token.',
+    not_configured: 'Sendspin Sync er ikke satt opp ennå. Legg til integrasjonen under Innstillinger > Enheter og tjenester.',
     ma_error: 'Fikk ikke lest fra Music Assistant. Sjekk integrasjonen.',
     no_groups: 'Fant ingen synkgrupper i Music Assistant.',
     group: 'Synkgruppe',
     shared: (name, groups) => `${name} er også med i ${groups}. Den har én forsinkelse for alle grupper, så en endring her påvirker også disse.`,
     manual: 'Manuell justering',
     manual_help: 'Endringer gjelder med en gang. Høyere verdi gjør at spilleren spiller tidligere (kompenserer for forsinkelsen i utgangen). Bruk Solo for å høre én spiller om gangen.',
-    delay: 'Forsinkelse',
     status_unsupported: 'Denne spilleren støtter ikke synkforsinkelse (eldre Sendspin-klient eller Music Assistant-versjon).',
     status_offline: 'Spilleren er frakoblet. Forsinkelsen kan endres når den er tilkoblet.',
     status_no_sendspin: 'Ikke en Sendspin-spiller.',
@@ -80,7 +101,7 @@ const STRINGS = {
     session_help: 'Lagrer volum, demping og kø for alle medlemmer og gjenoppretter dem når du avslutter.',
     signal: 'Signal',
     sig_clicks: 'Klikkespor',
-    sig_chirp: 'Chirp-signal',
+    sig_noise: 'Teststøy',
     sig_none: 'Ingen (behold musikken min)',
     volume: 'Testvolum',
     start: 'Start',
@@ -88,44 +109,152 @@ const STRINGS = {
     solo: 'Solo',
     all: 'Alle',
     running_other: (g) => `En økt kjører for ${g}.`,
-    measure: 'Mål med mikrofon',
-    measure_help: 'Stå der du vanligvis lytter og hold telefonen i ro. Alle høyttalerne i gruppen må høres tydelig der. Hver spiller spilles alene etter tur (de andre skrus ned) mens telefonen tar opp. Hold det stille i rommet.',
-    measure_start: 'Start måling',
-    insecure: 'Mikrofonen krever sikker tilkobling. Åpne Home Assistant over HTTPS (eller i appen) for å måle.',
-    no_mic: 'Denne nettleseren gir ikke tilgang til mikrofonen.',
-    step_ref: 'Henter testsignal…',
-    step_mic: 'Ber om mikrofon…',
-    step_start: 'Starter testsignal…',
-    step_solo: (name, i, n) => `Tar opp ${name} (${i}/${n})…`,
-    step_restore: 'Gjenoppretter spillere…',
-    step_analyse: 'Analyserer…',
-    too_quiet: (name) => `Et opptak av ${name} var for svakt og ble forkastet. Skru opp testvolumet eller gå nærmere.`,
-    low_conf: (name) => `Et opptak av ${name} var usikkert (ekko eller støy) og ble forkastet.`,
-    not_measured: (name) => `${name} kunne ikke måles. Mål på nytt.`,
-    drift: (name, ms) => `${name} ga ulike resultater i de to opptakene (${ms} ms fra hverandre). Den ble trolig ikke hørt tydelig og blir ikke endret. Sjekk at den spiller og høres her, og mål på nytt.`,
-    results: 'Resultat',
-    col_player: 'Spiller',
-    col_offset: 'Høres etter første',
+    error: 'Feil',
+    restore_warn: 'Gjenopprettingen ga advarsler:',
+    wiz: 'Kalibrer høyttalere',
+    wiz_help: 'Gå til høyttalerne én etter én med telefonen. En svak teststøy spilles på én høyttaler om gangen. Høyttalere i andre etasjer går fint.',
+    wiz_pick: 'Høyttalere som skal måles',
+    wiz_hist: (d) => `målt ${d}`,
+    wiz_need_two: 'Velg minst to høyttalere. For å måle én høyttaler på nytt, velg også én som er målt før.',
+    wiz_long: 'Lengre måling (støyende rom)',
+    wiz_start: 'Start kalibrering',
+    wiz_insecure: 'Mikrofonen krever sikker tilkobling. Åpne Home Assistant over HTTPS (eller i appen) for å måle.',
+    wiz_no_mic: 'Denne nettleseren gir ikke tilgang til mikrofonen.',
+    wiz_loading: 'Henter testsignal…',
+    wiz_floor: 'Måler bakgrunnsstøy, vær stille…',
+    wiz_starting: 'Starter testsignal…',
+    wiz_floor_value: (db) => `Bakgrunnsstøy: ${db} dB`,
+    wiz_go: (name, i, n) => `Høyttaler ${i} av ${n}: ${name}`,
+    wiz_go_help: 'Gå til denne høyttaleren og hold telefonen omtrent 1 m foran den, like langt unna for alle høyttalerne. Hold skjermen på.',
+    wiz_measure: 'Mål',
+    wiz_measuring: (k, n) => `Måler… ${k} gode opptak av ${n}`,
+    wiz_remeasure: 'Mål på nytt',
+    wiz_next: 'Neste høyttaler',
+    wiz_check_first: (name) => `Kontroller ${name} igjen (anbefalt)`,
+    wiz_finish: 'Ferdig',
+    wiz_cancel: 'Avbryt',
+    wiz_snr: (db) => `signalet ${db} dB over støyen`,
+    q_good: 'God',
+    q_ok: 'OK',
+    q_poor: 'Dårlig',
+    too_noisy: 'For mye støy, eller høyttaleren ble ikke hørt. Gå nærmere høyttaleren eller vent til det er roligere, og mål på nytt.',
+    rej_clipping: 'for høyt (klipping)',
+    rej_impulsive: 'støyutbrudd',
+    rej_low_confidence: 'ikke tydelig hørt',
+    broken: 'Opptaket ble avbrutt (skjermen låst eller appen i bakgrunnen). Start på nytt.',
+    summary: 'Resultat',
+    col_player: 'Høyttaler',
+    col_quality: 'Kvalitet',
     col_now: 'Nå',
     col_new: 'Forslag',
-    spread: (ms) => `Forskjell mellom første og siste spiller nå: ${ms} ms`,
+    drift: (ppm) => `Klokkeavvik i telefonen ${ppm} ppm (korrigert).`,
+    not_linked: (names) => `Ikke koblet til de andre høyttalerne: ${names}. Mål dem sammen med minst én av de andre.`,
     apply: 'Bruk forslag',
     applied: 'Forsinkelsene er lagret.',
-    cannot_adjust: (name) => `${name} kommer for sent, men har ingen justerbar forsinkelse, så den kan ikke justeres inn.`,
-    error: 'Feil',
-    restore_warn: 'Gjenopprettingen ga advarsler:'
+    cannot_adjust: (name) => `${name} kommer for sent, men har ingen justerbar forsinkelse.`,
+    saved: 'Målingene er lagret. Én høyttaler kan måles på nytt senere sammen med en hvilken som helst målt høyttaler.'
   }
 }
 
-const SETTLE_MS = 1000
-const WINDOW_MS = 2500
-const STARTUP_MS = 4000
-const QUIET_RMS = 0.002
-const MIN_CONFIDENCE = 1.5
+const SETTLE_SEC = 1.0
+const WINDOW_SEC = 2.0
+const TARGET_WINDOWS = 4
+const SPEAKER_TIMEOUT_SEC = 25
+const SPEAKER_TIMEOUT_LONG_SEC = 50
 
 const esc = (s) =>
   String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+// AudioWorklet recorder: runs on the audio thread, so analysis on the main
+// thread never drops samples. Every chunk carries its context frame number.
+const WORKLET = `
+class SssRecorder extends AudioWorkletProcessor {
+  constructor() { super(); this.buf = new Float32Array(4096); this.n = 0; this.start = 0 }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0]
+    if (!ch) return true
+    if (this.n === 0) this.start = currentFrame
+    this.buf.set(ch, this.n)
+    this.n += ch.length
+    if (this.n + 128 > this.buf.length) {
+      this.port.postMessage({ frame: this.start, data: this.buf.slice(0, this.n) })
+      this.n = 0
+    }
+    return true
+  }
+}
+registerProcessor('sss-recorder', SssRecorder)
+`
+
+class Recorder {
+  async start() {
+    this.stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 }
+    })
+    this.ctx = new (window.AudioContext || window.webkitAudioContext)()
+    await this.ctx.resume()
+    this.rate = this.ctx.sampleRate
+    this.chunks = []
+    this.lastFrame = 0
+    const source = this.ctx.createMediaStreamSource(this.stream)
+    const sink = this.ctx.createGain()
+    sink.gain.value = 0
+    if (this.ctx.audioWorklet) {
+      const url = URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' }))
+      await this.ctx.audioWorklet.addModule(url)
+      this.node = new AudioWorkletNode(this.ctx, 'sss-recorder')
+      this.node.port.onmessage = (e) => this._push(e.data.frame, e.data.data)
+    } else {
+      this.node = this.ctx.createScriptProcessor(4096, 1, 1)
+      this.node.onaudioprocess = (e) =>
+        this._push(Math.round(e.playbackTime * this.rate), new Float32Array(e.inputBuffer.getChannelData(0)))
+    }
+    source.connect(this.node)
+    this.node.connect(sink)
+    sink.connect(this.ctx.destination)
+    this.t0Perf = performance.now()
+    this.t0Ctx = this.ctx.currentTime
+  }
+
+  _push(frame, data) {
+    this.chunks.push({ frame, data })
+    this.lastFrame = frame + data.length
+    const keep = frame - 40 * this.rate
+    while (this.chunks.length && this.chunks[0].frame + this.chunks[0].data.length < keep) this.chunks.shift()
+  }
+
+  now() {
+    return this.ctx.currentTime
+  }
+
+  /** The audio clock must keep pace with the wall clock; a suspended context breaks the timeline. */
+  continuous() {
+    const wall = (performance.now() - this.t0Perf) / 1000
+    const audio = this.ctx.currentTime - this.t0Ctx
+    return Math.abs(wall - audio) < 0.5 && this.ctx.state === 'running'
+  }
+
+  async segment(startSec, lengthSec) {
+    const start = Math.round(startSec * this.rate)
+    const len = Math.round(lengthSec * this.rate)
+    while (this.lastFrame < start + len) await sleep(50)
+    const out = new Float32Array(len)
+    for (const c of this.chunks) {
+      const a = Math.max(start, c.frame)
+      const b = Math.min(start + len, c.frame + c.data.length)
+      if (b > a) out.set(c.data.subarray(a - c.frame, b - c.frame), a - start)
+    }
+    return out
+  }
+
+  async stop() {
+    this.stream?.getTracks().forEach((t) => t.stop())
+    try {
+      await this.ctx?.close()
+    } catch (_) {}
+  }
+}
 
 class SendspinSyncCard extends HTMLElement {
   constructor() {
@@ -138,10 +267,12 @@ class SendspinSyncCard extends HTMLElement {
     this._pending = {}
     this._timers = {}
     this._busy = false
-    this._log = []
-    this._results = null
     this._message = null
     this._interacting = false
+    this._wiz = null
+    this._history = []
+    this._picked = null
+    this._long = false
   }
 
   setConfig(config) {
@@ -163,12 +294,13 @@ class SendspinSyncCard extends HTMLElement {
     if (first) {
       this._lang = /^(nb|no|nn)/.test(hass.language || '') ? 'nb' : 'en'
       this._refresh(true)
+      this._loadHistory()
     }
   }
 
   connectedCallback() {
     this._poll = setInterval(() => {
-      if (!document.hidden && !this._busy) this._refresh(false)
+      if (!document.hidden && !this._busy && !this._wiz) this._refresh(false)
     }, 10000)
   }
 
@@ -195,8 +327,20 @@ class SendspinSyncCard extends HTMLElement {
     if (!this._interacting) this._render()
   }
 
+  async _loadHistory() {
+    try {
+      this._history = (await this._hass.callWS({ type: 'sendspin_sync/measurements' })).sessions || []
+    } catch (_) {
+      this._history = []
+    }
+  }
+
   _groupData() {
     return (this._data?.groups || []).find((g) => g.group_id === this._group)
+  }
+
+  _measurable(group) {
+    return (group?.members || []).filter((m) => m.sendspin && m.available)
   }
 
   _delayOf(m) {
@@ -213,7 +357,7 @@ class SendspinSyncCard extends HTMLElement {
     if (row) {
       row.querySelector('.value').textContent = `${v} ms`
       const slider = row.querySelector('input[type=range]')
-      if (slider && document.activeElement !== slider) slider.value = String(Math.min(v, 1000))
+      if (slider && this.shadowRoot.activeElement !== slider) slider.value = String(Math.min(v, 1000))
     }
     clearTimeout(this._timers[m.entity_id])
     this._timers[m.entity_id] = setTimeout(async () => {
@@ -238,159 +382,6 @@ class SendspinSyncCard extends HTMLElement {
     await this._refresh(false)
   }
 
-  // ---------------------------------------------------------------- measurement
-
-  async _measure() {
-    const group = this._groupData()
-    if (!group || this._busy) return
-    if (!window.isSecureContext) {
-      this._message = this.t('insecure')
-      return this._render()
-    }
-    if (!navigator.mediaDevices?.getUserMedia) {
-      this._message = this.t('no_mic')
-      return this._render()
-    }
-    const members = group.members.filter((m) => m.sendspin && m.available)
-    if (members.length < 1) return
-    this._busy = true
-    this._results = null
-    this._message = null
-    this._log = []
-    const log = (s) => {
-      this._log.push(s)
-      this._render()
-    }
-    let stream = null
-    let ctx = null
-    let wakeLock = null
-    let sessionStarted = false
-    const chunks = []
-    let total = 0
-    const warnings = []
-    try {
-      log(this.t('step_ref'))
-      const resp = await fetch(this._data.signal_url, { cache: 'force-cache' })
-      if (!resp.ok) throw new Error(`signal HTTP ${resp.status}`)
-      const wav = parseWav(await resp.arrayBuffer())
-      const periodMs = (wav.samples.length / wav.sampleRate) * 1000
-      const reference = prepareReference(wav)
-
-      log(this.t('step_mic'))
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 }
-      })
-      try {
-        wakeLock = await navigator.wakeLock?.request('screen')
-      } catch (_) {
-        wakeLock = null
-      }
-      ctx = new (window.AudioContext || window.webkitAudioContext)()
-      await ctx.resume()
-      const source = ctx.createMediaStreamSource(stream)
-      const proc = ctx.createScriptProcessor(4096, 1, 1)
-      const mute = ctx.createGain()
-      mute.gain.value = 0
-      proc.onaudioprocess = (e) => {
-        const data = new Float32Array(e.inputBuffer.getChannelData(0))
-        chunks.push(data)
-        total += data.length
-      }
-      source.connect(proc)
-      proc.connect(mute)
-      mute.connect(ctx.destination)
-      const rate = ctx.sampleRate
-
-      log(this.t('step_start'))
-      const plan = planSequence(members.map((m) => m.player_id))
-      await this._hass.callService('sendspin_sync', 'start_session', {
-        group_id: group.group_id,
-        signal: 'chirp',
-        volume: this._volume
-      })
-      sessionStarted = true
-      await this._hass.callService('sendspin_sync', 'solo', { group_id: group.group_id, player_id: plan[0] })
-      await sleep(STARTUP_MS)
-
-      const windows = []
-      let current = plan[0]
-      for (let i = 0; i < plan.length; i++) {
-        const id = plan[i]
-        const m = members.find((x) => x.player_id === id)
-        log(this.t('step_solo', m.name, i + 1, plan.length))
-        if (id !== current) {
-          await this._hass.callService('sendspin_sync', 'solo', { group_id: group.group_id, player_id: id })
-          current = id
-        }
-        await sleep(SETTLE_MS)
-        const start = total
-        await sleep(WINDOW_MS)
-        windows.push({ id, start, length: Math.round((WINDOW_MS / 1000) * rate) })
-      }
-      await sleep(200)
-
-      log(this.t('step_restore'))
-      source.disconnect()
-      proc.disconnect()
-      const report = await this._stopSession(group.group_id)
-      sessionStarted = false
-      if (report?.warnings?.length) warnings.push(`${this.t('restore_warn')} ${report.warnings.join('; ')}`)
-
-      log(this.t('step_analyse'))
-      await sleep(30)
-      const rec = new Float32Array(total)
-      let off = 0
-      for (const c of chunks) {
-        rec.set(c, off)
-        off += c.length
-      }
-      const correlator = new Correlator(reference, WORK_RATE, Math.ceil((WINDOW_MS / 1000) * WORK_RATE) + 64)
-      const measured = []
-      for (const w of windows) {
-        const seg = rec.subarray(w.start, w.start + w.length)
-        let energy = 0
-        for (let i = 0; i < seg.length; i++) energy += seg[i] * seg[i]
-        const rms = Math.sqrt(energy / Math.max(1, seg.length))
-        const res = measureWindow(correlator, rec, rate, w.start, w.length)
-        measured.push({ id: w.id, arrivalMs: res.arrivalMs, confidence: res.confidence, rms })
-        await sleep(0)
-      }
-      const { arrivals, rejected } = selectArrivals(measured, { minConfidence: MIN_CONFIDENCE, minRms: QUIET_RMS, periodMs })
-      for (const r of rejected) {
-        const m = members.find((x) => x.player_id === r.id)
-        warnings.push(this.t(r.reason === 'too_quiet' ? 'too_quiet' : 'low_conf', m.name))
-      }
-      for (const m of members) if (!arrivals[m.player_id]) warnings.push(this.t('not_measured', m.name))
-      const proposal = proposeDelays(
-        members.map((m) => ({ id: m.player_id, arrivalsMs: arrivals[m.player_id] || [], currentDelayMs: this._delayOf(m) }))
-      )
-      for (const r of proposal.rows) {
-        const m = members.find((x) => x.player_id === r.id)
-        if (!r.reliable) warnings.push(this.t('drift', m.name, r.repeatSpreadMs.toFixed(1)))
-        if (!m.delay_supported && r.proposedMs > 0) warnings.push(this.t('cannot_adjust', m.name))
-      }
-      this._results = { groupId: group.group_id, proposal, warnings: [...new Set(warnings)] }
-      this._log = []
-    } catch (err) {
-      this._message = `${this.t('error')}: ${err.message || err}`
-      if (sessionStarted) {
-        try {
-          await this._stopSession(group.group_id)
-        } catch (_) {}
-      }
-    } finally {
-      stream?.getTracks().forEach((tr) => tr.stop())
-      try {
-        await ctx?.close()
-      } catch (_) {}
-      try {
-        await wakeLock?.release()
-      } catch (_) {}
-      this._busy = false
-      await this._refresh(true)
-    }
-  }
-
   async _stopSession(groupId) {
     const resp = await this._hass.callWS({
       type: 'call_service',
@@ -402,20 +393,268 @@ class SendspinSyncCard extends HTMLElement {
     return resp?.response
   }
 
-  async _applyResults() {
+  // ---------------------------------------------------------- calibration
+
+  _lastMeasured(targetId) {
+    let ts = null
+    for (const s of this._history) for (const r of s.results) if (r.target_id === targetId && (!ts || s.ts > ts)) ts = s.ts
+    return ts
+  }
+
+  async _wizStart() {
     const group = this._groupData()
-    if (!this._results || !group) return
-    for (const r of this._results.proposal.rows) {
-      const m = group.members.find((x) => x.player_id === r.id)
-      if (!r.reliable || !m?.entity_id || !m.delay_supported || r.proposedMs === this._delayOf(m)) continue
-      await this._hass.callService('number', 'set_value', { entity_id: m.entity_id, value: r.proposedMs })
+    if (!group || this._wiz) return
+    if (!window.isSecureContext) return this._flash(this.t('wiz_insecure'))
+    if (!navigator.mediaDevices?.getUserMedia) return this._flash(this.t('wiz_no_mic'))
+    const picked = this._measurable(group).filter((m) => this._picked?.has(m.player_id) ?? true)
+    if (picked.length < 2) return this._flash(this.t('wiz_need_two'))
+    const wiz = (this._wiz = {
+      group,
+      speakers: picked,
+      idx: 0,
+      phase: 'prepare',
+      status: this.t('wiz_loading'),
+      windows: [],
+      per: {},
+      anchor: null,
+      wakeLock: null
+    })
+    this._busy = true
+    this._render()
+    try {
+      const resp = await fetch(this._data.signal_url, { cache: 'force-cache' })
+      if (!resp.ok) throw new Error(`signal HTTP ${resp.status}`)
+      const wav = parseWav(await resp.arrayBuffer())
+      wiz.periodMs = (wav.samples.length / wav.sampleRate) * 1000
+      wiz.refWork = prepareReference(wav)
+      wiz.rec = new Recorder()
+      await wiz.rec.start()
+      try {
+        wiz.wakeLock = await navigator.wakeLock?.request('screen')
+      } catch (_) {}
+      wiz.status = this.t('wiz_floor')
+      this._render()
+      await sleep(300)
+      const t = wiz.rec.now()
+      wiz.floorDb = bandLevelDb(await wiz.rec.segment(t, 1.5), wiz.rec.rate)
+      wiz.status = this.t('wiz_starting')
+      this._render()
+      // every member stays in the stream (one timeline); all but one are turned down
+      await this._hass.callService('sendspin_sync', 'start_session', {
+        group_id: group.group_id,
+        signal: 'noise',
+        volume: this._volume
+      })
+      wiz.sessionStarted = true
+      wiz.streamGuessSec = wiz.rec.now() + 1.0
+      await this._hass.callService('sendspin_sync', 'solo', { group_id: group.group_id, player_id: picked[0].player_id })
+      wiz.phase = 'go'
+      wiz.status = null
+    } catch (err) {
+      await this._wizAbort(`${this.t('error')}: ${err.message || err}`)
+      return
+    } finally {
+      this._busy = false
     }
-    this._results = null
+    this._render()
+  }
+
+  _flash(msg) {
+    this._message = msg
+    this._render()
+  }
+
+  _expectedArrival(m) {
+    const wiz = this._wiz
+    if (!wiz.anchor) return { ms: wiz.streamGuessSec * 1000, half: 8 }
+    // a speaker with more compensation is heard earlier
+    return { ms: wiz.anchor.ms + (wiz.anchor.delay - this._delayOf(m)), half: 1.5 }
+  }
+
+  async _wizMeasure(again = false) {
+    const wiz = this._wiz
+    if (!wiz || wiz.phase === 'measuring') return
+    const m = wiz.speakers[wiz.idx]
+    // the final check of the first speaker is kept apart: it is offset by
+    // the clock drift over the walk, which is exactly what it measures
+    const per = wiz.checking
+      ? (wiz.check ||= { windows: [], rejected: {} })
+      : (wiz.per[m.player_id] ||= { windows: [], rejected: {} })
+    if (again) {
+      per.windows = []
+      per.rejected = {}
+    }
+    wiz.phase = 'measuring'
+    this._render()
+    try {
+      await this._hass.callService('sendspin_sync', 'solo', { group_id: wiz.group.group_id, player_id: m.player_id })
+      let t = wiz.rec.now() + SETTLE_SEC
+      const deadline = wiz.rec.now() + (this._long ? SPEAKER_TIMEOUT_LONG_SEC : SPEAKER_TIMEOUT_SEC)
+      const delay = this._delayOf(m)
+      while (wiz.rec.now() < deadline) {
+        if (!wiz.rec.continuous()) throw new Error(this.t('broken'))
+        const segment = await wiz.rec.segment(t, WINDOW_SEC)
+        const guess = this._expectedArrival(m)
+        const periodSamples = wiz.refWork.length
+        const res = measureWindowAt(
+          wiz.refWork, segment, wiz.rec.rate, t,
+          expectedPosition(t, guess.ms, periodSamples), guess.half * WORK_RATE
+        )
+        const reason = rejectReason(res)
+        per.lastSnr = Math.round(res.bandDb - wiz.floorDb)
+        if (reason) {
+          per.rejected[reason] = (per.rejected[reason] || 0) + 1
+        } else {
+          const arrivalMs = unwrapArrival(res.arrivalMs, guess.ms, wiz.periodMs)
+          per.windows.push({ id: m.player_id, tSec: t, arrivalMs })
+          wiz.anchor = { ms: arrivalMs, delay }
+        }
+        per.delay = delay
+        per.agg = aggregate(per.windows.map((w) => w.arrivalMs))
+        this._render()
+        if (per.agg.n >= TARGET_WINDOWS && per.agg.quality === 'good') break
+        t += WINDOW_SEC + 0.1
+        await sleep(0)
+      }
+    } catch (err) {
+      await this._wizAbort(err.message || String(err))
+      return
+    }
+    wiz.phase = 'measured'
+    if (wiz.checking) wiz.checkDone = true
+    this._render()
+  }
+
+  async _wizNext() {
+    const wiz = this._wiz
+    if (!wiz) return
+    if (wiz.idx < wiz.speakers.length - 1) {
+      wiz.idx++
+      wiz.phase = 'go'
+      await this._hass.callService('sendspin_sync', 'solo', {
+        group_id: wiz.group.group_id,
+        player_id: wiz.speakers[wiz.idx].player_id
+      })
+    }
+    this._render()
+  }
+
+  async _wizCheckFirst() {
+    const wiz = this._wiz
+    wiz.idx = 0
+    wiz.checking = true
+    wiz.phase = 'go'
+    await this._hass.callService('sendspin_sync', 'solo', { group_id: wiz.group.group_id, player_id: wiz.speakers[0].player_id })
+    this._render()
+  }
+
+  async _wizFinish() {
+    const wiz = this._wiz
+    if (!wiz) return
+    this._busy = true
+    const report = await this._wizStop()
+    // inliers of every usable speaker, then one drift fit over the whole walk
+    const kept = []
+    const quality = {}
+    for (const m of wiz.speakers) {
+      const per = wiz.per[m.player_id]
+      const agg = per ? aggregate(per.windows.map((w) => w.arrivalMs)) : { quality: 'poor' }
+      quality[m.player_id] = agg.quality
+      if (agg.quality === 'poor') continue
+      const tol = Math.max(2.5, 3 * 1.4826 * (agg.mad ?? 0)) + 1
+      kept.push(...per.windows.filter((w) => Math.abs(w.arrivalMs - agg.estimateMs) <= tol))
+    }
+    let fit = fitDrift(kept)
+    const first = wiz.speakers[0].player_id
+    if (wiz.check?.windows.length && fit.latencyMs[first] !== undefined) {
+      // long baseline: the first speaker again at the end pins the drift
+      const detrended = wiz.check.windows.map((w) => w.arrivalMs - (fit.ratePpm / 1000) * w.tSec)
+      const agg = aggregate(detrended)
+      if (agg.quality !== 'poor') {
+        const tol = Math.max(2.5, 3 * 1.4826 * (agg.mad ?? 0)) + 1
+        const back = wiz.check.windows.filter((w, i) => Math.abs(detrended[i] - agg.estimateMs) <= tol)
+        fit = fitDrift([...kept, ...back.map((w) => ({ ...w, id: first }))])
+      }
+    }
+    const results = wiz.speakers
+      .filter((m) => fit.latencyMs[m.player_id] !== undefined)
+      .map((m) => ({
+        target_id: m.target_id,
+        player_id: m.player_id,
+        name: m.name,
+        intrinsic_ms: fit.latencyMs[m.player_id] + (wiz.per[m.player_id]?.delay ?? 0),
+        quality: quality[m.player_id],
+        n: wiz.per[m.player_id]?.agg?.n ?? 0,
+        mad: wiz.per[m.player_id]?.agg?.mad ?? null,
+        delay_ms: wiz.per[m.player_id]?.delay ?? null
+      }))
+    if (results.length >= 2) {
+      const session = { id: `s${Date.now()}`, ts: Date.now() / 1000, group_id: wiz.group.group_id, drift_ppm: fit.ratePpm, results }
+      try {
+        await this._hass.callWS({ type: 'sendspin_sync/save_measurement', session })
+      } catch (err) {
+        this._message = `${this.t('error')}: ${err.message || err}`
+      }
+      await this._loadHistory()
+    }
+    const solved = solveSessions(this._history)
+    const ids = wiz.group.members.filter((m) => m.sendspin).map((m) => m.target_id)
+    const comp = {}
+    for (const id of ids) if (solved.component[id] !== undefined) comp[solved.component[id]] = (comp[solved.component[id]] || 0) + 1
+    const main = Object.entries(comp).sort((a, b) => b[1] - a[1])[0]?.[0]
+    const linked = ids.filter((id) => String(solved.component[id]) === main)
+    const proposal = proposeFromLatencies(solved.latencyMs, linked)
+    this._summary = {
+      group: wiz.group,
+      quality,
+      proposal,
+      driftPpm: fit.ratePpm,
+      notLinked: wiz.group.members.filter((m) => m.sendspin && !linked.includes(m.target_id)).map((m) => m.name),
+      warnings: report?.warnings || []
+    }
+    this._wiz = null
+    this._busy = false
+    await this._refresh(true)
+  }
+
+  async _wizStop() {
+    const wiz = this._wiz
+    let report = null
+    if (wiz?.sessionStarted) {
+      try {
+        report = await this._stopSession(wiz.group.group_id)
+      } catch (_) {}
+      wiz.sessionStarted = false
+    }
+    await wiz?.rec?.stop()
+    try {
+      await wiz?.wakeLock?.release()
+    } catch (_) {}
+    return report
+  }
+
+  async _wizAbort(message) {
+    await this._wizStop()
+    this._wiz = null
+    this._busy = false
+    this._message = message
+    await this._refresh(true)
+  }
+
+  async _applySummary() {
+    const s = this._summary
+    if (!s) return
+    for (const m of s.group.members) {
+      const v = s.proposal[m.target_id]
+      if (v === undefined || !m.entity_id || !m.delay_supported || v === this._delayOf(m)) continue
+      await this._hass.callService('number', 'set_value', { entity_id: m.entity_id, value: v })
+    }
+    this._summary = null
     this._message = this.t('applied')
     await this._refresh(true)
   }
 
-  // ---------------------------------------------------------------- rendering
+  // ---------------------------------------------------------- rendering
 
   _render() {
     const d = this._data
@@ -433,7 +672,6 @@ class SendspinSyncCard extends HTMLElement {
   _renderBody(d) {
     const group = this._groupData()
     const session = d.session
-    const sessionHere = session && session.group_id === group?.group_id
     const opts = d.groups
       .map((g) => `<option value="${esc(g.group_id)}" ${g.group_id === this._group ? 'selected' : ''}>${esc(g.name)}</option>`)
       .join('')
@@ -441,6 +679,17 @@ class SendspinSyncCard extends HTMLElement {
       .filter((m) => m.other_groups?.length)
       .map((m) => `<p class="info">${esc(this.t('shared', m.name, m.other_groups.join(', ')))}</p>`)
       .join('')
+    return `
+      <label class="block">${esc(this.t('group'))}
+        <select data-act="group" ${this._busy || session || this._wiz ? 'disabled' : ''}>${opts}</select></label>
+      ${shared}
+      ${this._message ? `<p class="info">${esc(this._message)}</p>` : ''}
+      ${this._renderWizard(group, session)}
+      ${this._wiz ? '' : this._renderManual(group, session)}`
+  }
+
+  _renderManual(group, session) {
+    const sessionHere = session && session.group_id === group?.group_id
     const rows = (group?.members || []).map((m) => this._renderMember(m, sessionHere, session)).join('')
     const sessionBlock = sessionHere
       ? `<div class="row">
@@ -453,28 +702,18 @@ class SendspinSyncCard extends HTMLElement {
         : `<div class="row">
              <label>${esc(this.t('signal'))}
                <select data-act="signal">
-                 ${['clicks', 'chirp', 'none'].map((s) => `<option value="${s}" ${s === this._signal ? 'selected' : ''}>${esc(this.t('sig_' + s))}</option>`).join('')}
+                 ${['clicks', 'noise', 'none'].map((s) => `<option value="${s}" ${s === this._signal ? 'selected' : ''}>${esc(this.t('sig_' + s))}</option>`).join('')}
                </select></label>
              <label>${esc(this.t('volume'))} <input type="range" min="0" max="100" value="${this._volume}" data-act="volume-pre"></label>
              <button data-act="start" class="primary" ${this._busy ? 'disabled' : ''}>${esc(this.t('start'))}</button>
            </div>`
     return `
-      <label class="block">${esc(this.t('group'))}
-        <select data-act="group" ${this._busy || session ? 'disabled' : ''}>${opts}</select></label>
-      ${shared}
-      ${this._message ? `<p class="info">${esc(this._message)}</p>` : ''}
-      <h3>${esc(this.t('session'))}</h3>
-      <p class="help">${esc(this.t('session_help'))}</p>
-      ${sessionBlock}
       <h3>${esc(this.t('manual'))}</h3>
       <p class="help">${esc(this.t('manual_help'))}</p>
       ${rows}
-      <h3>${esc(this.t('measure'))}</h3>
-      <p class="help">${esc(this.t('measure_help'))}</p>
-      ${!window.isSecureContext ? `<p class="warn">${esc(this.t('insecure'))}</p>` : ''}
-      <button data-act="measure" class="primary" ${this._busy || session ? 'disabled' : ''}>${esc(this.t('measure_start'))}</button>
-      ${this._log.length ? `<ul class="log">${this._log.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>` : ''}
-      ${this._renderResults(group)}`
+      <h3>${esc(this.t('session'))}</h3>
+      <p class="help">${esc(this.t('session_help'))}</p>
+      ${sessionBlock}`
   }
 
   _renderMember(m, sessionHere, session) {
@@ -495,18 +734,96 @@ class SendspinSyncCard extends HTMLElement {
       </div></div>`
   }
 
-  _renderResults(group) {
-    const r = this._results
-    if (!r || r.groupId !== group?.group_id) return ''
-    const name = (id) => group.members.find((m) => m.player_id === id)?.name || id
-    const rows = r.proposal.rows
-      .map((x) => `<tr><td>${esc(name(x.id))}</td><td>${x.reliable ? x.relativeMs.toFixed(1) + ' ms' : '?'}</td><td>${x.currentDelayMs} ms</td><td><b>${x.reliable ? x.proposedMs + ' ms' : '–'}</b></td></tr>`)
+  _qualityBadge(q) {
+    return `<span class="q q-${q}">${esc(this.t('q_' + q))}</span>`
+  }
+
+  _renderWizard(group, session) {
+    const wiz = this._wiz
+    if (this._summary && !wiz) return this._renderSummary()
+    if (!wiz) {
+      const members = this._measurable(group)
+      const fmtDate = (ts) => new Date(ts * 1000).toLocaleDateString(this._lang === 'nb' ? 'nb-NO' : 'en-GB')
+      const picks = members
+        .map((m) => {
+          const last = this._lastMeasured(m.target_id)
+          const checked = this._picked ? this._picked.has(m.player_id) : true
+          return `<label class="pick"><input type="checkbox" data-act="pick" data-id="${esc(m.player_id)}" ${checked ? 'checked' : ''}>
+            ${esc(m.name)} ${last ? `<span class="help">(${esc(this.t('wiz_hist', fmtDate(last)))})</span>` : ''}</label>`
+        })
+        .join('')
+      return `
+        <h3>${esc(this.t('wiz'))}</h3>
+        <p class="help">${esc(this.t('wiz_help'))}</p>
+        ${!window.isSecureContext ? `<p class="warn">${esc(this.t('wiz_insecure'))}</p>` : ''}
+        <div class="picks"><span class="help">${esc(this.t('wiz_pick'))}</span>${picks}</div>
+        <div class="row">
+          <label>${esc(this.t('volume'))} <input type="range" min="5" max="100" value="${this._volume}" data-act="volume-pre"></label>
+          <label class="pick"><input type="checkbox" data-act="long" ${this._long ? 'checked' : ''}> ${esc(this.t('wiz_long'))}</label>
+        </div>
+        <button data-act="wiz-start" class="primary" ${this._busy || session ? 'disabled' : ''}>${esc(this.t('wiz_start'))}</button>`
+    }
+    if (wiz.phase === 'prepare') return `<h3>${esc(this.t('wiz'))}</h3><p class="info">${esc(wiz.status || '')}</p>`
+    const m = wiz.speakers[wiz.idx]
+    const per = wiz.checking ? wiz.check : wiz.per[m.player_id]
+    const last = wiz.idx === wiz.speakers.length - 1
+    const progress = wiz.speakers
+      .map((s) => {
+        const p = wiz.per[s.player_id]
+        const q = p?.agg?.quality
+        return `<li class="${s === m ? 'cur' : ''}">${esc(s.name)} ${q ? this._qualityBadge(q) : ''}</li>`
+      })
       .join('')
-    return `<h3>${esc(this.t('results'))}</h3>
-      <p>${esc(this.t('spread', r.proposal.spreadBeforeMs.toFixed(1)))}</p>
-      <table><tr><th>${esc(this.t('col_player'))}</th><th>${esc(this.t('col_offset'))}</th><th>${esc(this.t('col_now'))}</th><th>${esc(this.t('col_new'))}</th></tr>${rows}</table>
-      ${r.warnings.map((w) => `<p class="warn">${esc(w)}</p>`).join('')}
-      ${r.proposal.reliableCount >= 2 ? `<button data-act="apply" class="primary">${esc(this.t('apply'))}</button>` : ''}`
+    const rejected = per
+      ? Object.entries(per.rejected)
+          .map(([k, v]) => `${esc(this.t('rej_' + k))} ×${v}`)
+          .join(', ')
+      : ''
+    const measuring = wiz.phase === 'measuring'
+    return `
+      <h3>${esc(this.t('wiz'))}</h3>
+      <p class="help">${esc(this.t('wiz_floor_value', wiz.floorDb.toFixed(0)))}</p>
+      <ol class="steps">${progress}</ol>
+      <div class="member">
+        <b>${esc(this.t('wiz_go', m.name, wiz.idx + 1, wiz.speakers.length))}</b>
+        <p class="help">${esc(this.t('wiz_go_help'))}</p>
+        ${per ? `<p>${this._qualityBadge(per.agg?.quality || 'poor')} ${esc(this.t('wiz_measuring', per.agg?.n || 0, TARGET_WINDOWS))}
+          ${per.lastSnr !== undefined ? `· ${esc(this.t('wiz_snr', per.lastSnr))}` : ''}</p>` : ''}
+        ${rejected ? `<p class="help">${rejected}</p>` : ''}
+        ${per && !measuring && per.agg?.quality === 'poor' ? `<p class="warn">${esc(this.t('too_noisy'))}</p>` : ''}
+        <div class="row">
+          ${measuring ? '' : per ? `<button data-act="wiz-again">${esc(this.t('wiz_remeasure'))}</button>` : `<button data-act="wiz-measure" class="primary">${esc(this.t('wiz_measure'))}</button>`}
+          ${!measuring && per && !last && !wiz.checking ? `<button data-act="wiz-next" class="primary">${esc(this.t('wiz_next'))}</button>` : ''}
+          ${!measuring && per && last && !wiz.checking ? `<button data-act="wiz-check">${esc(this.t('wiz_check_first', wiz.speakers[0].name))}</button>` : ''}
+          ${!measuring && per && ((last && !wiz.checking) || wiz.checkDone) ? `<button data-act="wiz-finish" class="primary">${esc(this.t('wiz_finish'))}</button>` : ''}
+          ${measuring ? '' : `<button data-act="wiz-cancel">${esc(this.t('wiz_cancel'))}</button>`}
+        </div>
+      </div>`
+  }
+
+  _renderSummary() {
+    const s = this._summary
+    const rows = s.group.members
+      .filter((m) => m.sendspin)
+      .map((m) => {
+        const q = s.quality[m.player_id]
+        const v = s.proposal[m.target_id]
+        return `<tr><td>${esc(m.name)}</td><td>${q ? this._qualityBadge(q) : '–'}</td><td>${this._delayOf(m)} ms</td><td><b>${v !== undefined ? v + ' ms' : '–'}</b></td></tr>`
+      })
+      .join('')
+    const late = s.group.members.filter((m) => !m.delay_supported && (s.proposal[m.target_id] ?? 0) > 0)
+    return `
+      <h3>${esc(this.t('summary'))}</h3>
+      <table><tr><th>${esc(this.t('col_player'))}</th><th>${esc(this.t('col_quality'))}</th><th>${esc(this.t('col_now'))}</th><th>${esc(this.t('col_new'))}</th></tr>${rows}</table>
+      <p class="help">${esc(this.t('drift', s.driftPpm.toFixed(0)))} ${esc(this.t('saved'))}</p>
+      ${Object.values(s.quality).includes('poor') ? `<p class="warn">${esc(this.t('too_noisy'))}</p>` : ''}
+      ${s.notLinked.length ? `<p class="warn">${esc(this.t('not_linked', s.notLinked.join(', ')))}</p>` : ''}
+      ${late.map((m) => `<p class="warn">${esc(this.t('cannot_adjust', m.name))}</p>`).join('')}
+      ${s.warnings.length ? `<p class="warn">${esc(this.t('restore_warn'))} ${esc(s.warnings.join('; '))}</p>` : ''}
+      <div class="row">
+        ${Object.keys(s.proposal).length >= 2 ? `<button data-act="apply" class="primary">${esc(this.t('apply'))}</button>` : ''}
+        <button data-act="summary-close">${esc(this.t('wiz_cancel'))}</button>
+      </div>`
   }
 
   _bind() {
@@ -515,18 +832,26 @@ class SendspinSyncCard extends HTMLElement {
     const member = (id) => group?.members.find((m) => m.player_id === id)
     root.querySelectorAll('[data-act]').forEach((el) => {
       const act = el.dataset.act
-      if (act === 'group') el.addEventListener('change', () => ((this._group = el.value), (this._results = null), this._render()))
-      else if (act === 'signal') el.addEventListener('change', () => (this._signal = el.value))
-      else if (act === 'volume-pre') el.addEventListener('change', () => (this._volume = Number(el.value)))
+      const on = (ev, fn) => el.addEventListener(ev, fn)
+      if (act === 'group') on('change', () => ((this._group = el.value), (this._picked = null), (this._summary = null), this._render()))
+      else if (act === 'signal') on('change', () => (this._signal = el.value))
+      else if (act === 'volume-pre') on('change', () => (this._volume = Number(el.value)))
+      else if (act === 'long') on('change', () => (this._long = el.checked))
+      else if (act === 'pick')
+        on('change', () => {
+          this._picked ||= new Set(this._measurable(group).map((m) => m.player_id))
+          if (el.checked) this._picked.add(el.dataset.id)
+          else this._picked.delete(el.dataset.id)
+        })
       else if (act === 'volume')
-        el.addEventListener('change', () => {
+        on('change', () => {
           this._volume = Number(el.value)
           this._call('set_volume', { group_id: this._group, volume: this._volume })
         })
       else if (act === 'start')
-        el.addEventListener('click', () => this._call('start_session', { group_id: this._group, signal: this._signal, volume: this._volume }))
+        on('click', () => this._call('start_session', { group_id: this._group, signal: this._signal, volume: this._volume }))
       else if (act === 'stop')
-        el.addEventListener('click', async () => {
+        on('click', async () => {
           try {
             const report = await this._stopSession(this._group)
             this._message = report?.warnings?.length ? `${this.t('restore_warn')} ${report.warnings.join('; ')}` : null
@@ -535,22 +860,29 @@ class SendspinSyncCard extends HTMLElement {
           }
           await this._refresh(true)
         })
-      else if (act === 'solo') el.addEventListener('click', () => this._call('solo', { group_id: this._group, player_id: el.dataset.id }))
-      else if (act === 'solo-all') el.addEventListener('click', () => this._call('solo', { group_id: this._group }))
+      else if (act === 'solo') on('click', () => this._call('solo', { group_id: this._group, player_id: el.dataset.id }))
+      else if (act === 'solo-all') on('click', () => this._call('solo', { group_id: this._group }))
       else if (act === 'step')
-        el.addEventListener('click', () => {
+        on('click', () => {
           const m = member(el.dataset.id)
           if (m) this._setDelay(m, this._delayOf(m) + Number(el.dataset.step))
         })
       else if (act === 'slider') {
-        el.addEventListener('pointerdown', () => (this._interacting = true))
-        el.addEventListener('input', () => {
+        on('pointerdown', () => (this._interacting = true))
+        on('input', () => {
           const m = member(el.dataset.id)
           if (m) this._setDelay(m, Number(el.value))
         })
-        el.addEventListener('change', () => (this._interacting = false))
-      } else if (act === 'measure') el.addEventListener('click', () => this._measure())
-      else if (act === 'apply') el.addEventListener('click', () => this._applyResults())
+        on('change', () => (this._interacting = false))
+      } else if (act === 'wiz-start') on('click', () => this._wizStart())
+      else if (act === 'wiz-measure') on('click', () => this._wizMeasure(false))
+      else if (act === 'wiz-again') on('click', () => this._wizMeasure(true))
+      else if (act === 'wiz-next') on('click', () => this._wizNext())
+      else if (act === 'wiz-check') on('click', () => this._wizCheckFirst())
+      else if (act === 'wiz-finish') on('click', () => this._wizFinish())
+      else if (act === 'wiz-cancel') on('click', () => this._wizAbort(null))
+      else if (act === 'apply') on('click', () => this._applySummary())
+      else if (act === 'summary-close') on('click', () => ((this._summary = null), this._render()))
     })
   }
 }
@@ -563,7 +895,8 @@ const STYLE = `
   .warn { margin: 0; padding: 8px; border-radius: 8px; background: rgba(var(--rgb-warning-color, 255,152,0), 0.15); }
   .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .block, label { display: flex; flex-direction: column; gap: 4px; font-size: 0.9em; }
-  .row label { flex-direction: row; align-items: center; }
+  .row label, label.pick { flex-direction: row; align-items: center; }
+  .picks { display: flex; flex-direction: column; gap: 4px; }
   select, button { font: inherit; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--divider-color); background: var(--card-background-color); color: var(--primary-text-color); min-height: 40px; }
   button.primary { background: var(--primary-color); color: var(--text-primary-color, #fff); border: none; }
   button.on { background: var(--accent-color, var(--primary-color)); color: var(--text-primary-color, #fff); }
@@ -575,7 +908,12 @@ const STYLE = `
   input[type=range] { flex: 1; min-width: 120px; }
   table { width: 100%; border-collapse: collapse; font-size: 0.9em; }
   th, td { text-align: left; padding: 4px; border-bottom: 1px solid var(--divider-color); }
-  .log { margin: 0; padding-left: 18px; color: var(--secondary-text-color); }
+  .steps { margin: 0; padding-left: 20px; }
+  .steps li.cur { font-weight: 600; }
+  .q { padding: 1px 6px; border-radius: 6px; font-size: 0.85em; }
+  .q-good { background: rgba(var(--rgb-success-color, 76,175,80), 0.25); }
+  .q-ok { background: rgba(var(--rgb-warning-color, 255,152,0), 0.25); }
+  .q-poor { background: rgba(var(--rgb-error-color, 244,67,54), 0.25); }
 `
 
 if (!customElements.get('sendspin-sync-card')) {
@@ -584,6 +922,6 @@ if (!customElements.get('sendspin-sync-card')) {
   window.customCards.push({
     type: 'sendspin-sync-card',
     name: 'Sendspin Sync',
-    description: 'Calibrate the sync delay of Sendspin players in a Music Assistant sync group.'
+    description: 'Calibrate the sync delay of Sendspin players, room by room, with the phone microphone.'
   })
 }

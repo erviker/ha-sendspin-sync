@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.1 (unreleased)
+## 0.2.0 (unreleased)
 
 - First version.
 - Config flow with **Log in with Music Assistant**: the browser logs in on the Music Assistant login page (local user or Home Assistant provider), the integration's callback receives the session and exchanges it for a long-lived admin token, then revokes the session. Manual token entry as fallback. Reauth and reconfigure use the same login. Options flow for poll interval and the Home Assistant URL used for the test signal.
@@ -12,3 +12,9 @@
 - A member whose two recordings disagree is not given a proposal.
 - A stopped test item that MA refuses to delete is removed by rebuilding the queue.
 - Volume and mute to restore are read from the Sendspin protocol player (the universal player's cached state can lag), mute is sent before volume with a short gap, and volume is re-sent once after restore (older clients race read-modify-write updates of the sink).
+- Room-to-room calibration wizard: speakers are measured one at a time while the user walks with the phone (works across floors). One continuous group stream keeps a common timeline; a least-squares fit removes phone clock drift; an optional final check of the first speaker pins it.
+- Measurements are stored per player in Home Assistant and linked across sessions through shared speakers, so a single speaker can be re-measured or added later.
+- Noise-robust measurement: 6 min band-limited (1.5–8 kHz) noise signal, frequency-domain matched filter with PHAT-β weighting and analytic envelope, impulse gating, clipping and confidence checks, median/MAD aggregation with good/OK/poor quality, noise floor display, longer measurement option.
+- AudioWorklet recording with context frame stamps (analysis never drops samples).
+- Offline test suites: noise robustness sweep and walk simulation.
+

@@ -96,7 +96,7 @@
         },
         "signal": {
           "name": "Signal",
-          "description": "chirp = chirp-rekke for mikrofonmåling, clicks = klikkespor for lytting, none = uten signal (behold egen musikk)."
+          "description": "noise = båndbegrenset støy for mikrofonmåling, chirp = chirp-rekke, clicks = klikkespor for lytting, none = uten signal (behold egen musikk)."
         },
         "volume": {
           "name": "Testvolum",

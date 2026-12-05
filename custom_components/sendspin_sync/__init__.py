@@ -22,6 +22,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.network import NoURLAvailableError, get_url
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
 from .const import (
@@ -73,6 +74,9 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     add_extra_js_url(hass, f"{STATIC_URL}/{CARD_FILE}?v={VERSION}")
     hass.http.register_view(SignalView())
     websocket_api.async_register_command(hass, ws_state)
+    websocket_api.async_register_command(hass, ws_measurements)
+    websocket_api.async_register_command(hass, ws_save_measurement)
+    websocket_api.async_register_command(hass, ws_delete_measurement)
     _register_services(hass)
     return True
 
@@ -83,6 +87,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: SendspinSyncConfigEntry)
     await coordinator.async_config_entry_first_refresh()
     sessions = SessionManager(client, signal_base_url(hass, entry))
     entry.runtime_data = RuntimeData(client, coordinator, sessions)
+    entry.async_create_background_task(hass, get_signal(hass, "noise"), "sendspin_sync signal")
 
     async def _restore_on_stop(_event: Any) -> None:
         await _safe_stop(sessions)
@@ -128,6 +133,19 @@ async def async_unload_entry(hass: HomeAssistant, entry: SendspinSyncConfigEntry
 # --- test signal -------------------------------------------------------------
 
 
+_SIGNAL_CACHE: dict[str, tuple[bytes, str]] = {}
+_SIGNAL_LOCK = asyncio.Lock()
+
+
+async def get_signal(hass: HomeAssistant, name: str) -> tuple[bytes, str]:
+    """Rendered signal and its content tag (rendered once, in the executor)."""
+    async with _SIGNAL_LOCK:
+        if name not in _SIGNAL_CACHE:
+            data = await hass.async_add_executor_job(signals.render, name)
+            _SIGNAL_CACHE[name] = (data, signals.content_tag(data))
+        return _SIGNAL_CACHE[name]
+
+
 class SignalView(HomeAssistantView):
     """Serves the deterministic test signals. No auth: MA fetches them."""
 
@@ -135,22 +153,89 @@ class SignalView(HomeAssistantView):
     name = "api:sendspin_sync:signal"
     requires_auth = False
 
-    _cache: dict[str, bytes] = {}
-    _lock = asyncio.Lock()
-
     async def get(self, request: web.Request, name: str) -> web.Response:
         base = name.removesuffix(".wav")
         if not name.endswith(".wav") or base not in signals.SIGNALS:
             return web.Response(status=404)
-        async with self._lock:
-            if base not in self._cache:
-                hass = request.app["hass"]
-                self._cache[base] = await hass.async_add_executor_job(signals.render, base)
+        data, _tag = await get_signal(request.app["hass"], base)
         return web.Response(
-            body=self._cache[base],
+            body=data,
             content_type="audio/wav",
-            headers={"Cache-Control": "public, max-age=86400"},
+            # the browser asks for ?v=<content tag>, so it can cache forever
+            headers={"Cache-Control": "public, max-age=31536000, immutable"},
         )
+
+
+# --- measurement history -------------------------------------------------------
+
+STORE_KEY = f"{DOMAIN}.measurements"
+MAX_SESSIONS = 200
+
+
+def _store(hass: HomeAssistant) -> Store:
+    if (store := hass.data.get(STORE_KEY)) is None:
+        store = hass.data[STORE_KEY] = Store(hass, 1, STORE_KEY)
+    return store
+
+
+async def _load_sessions(hass: HomeAssistant) -> list[dict[str, Any]]:
+    data = await _store(hass).async_load() or {}
+    return list(data.get("sessions", []))
+
+
+@websocket_api.websocket_command({vol.Required("type"): "sendspin_sync/measurements"})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_measurements(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    connection.send_result(msg["id"], {"sessions": await _load_sessions(hass)})
+
+
+_RESULT_SCHEMA = vol.Schema(
+    {
+        vol.Required("target_id"): str,
+        vol.Optional("player_id"): str,
+        vol.Optional("name"): str,
+        vol.Required("intrinsic_ms"): vol.Coerce(float),
+        vol.Optional("quality"): vol.In(["good", "ok", "poor"]),
+        vol.Optional("n"): int,
+        vol.Optional("mad"): vol.Any(None, vol.Coerce(float)),
+        vol.Optional("delay_ms"): vol.Any(None, vol.Coerce(float)),
+    },
+    extra=vol.REMOVE_EXTRA,
+)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "sendspin_sync/save_measurement",
+        vol.Required("session"): {
+            vol.Required("id"): str,
+            vol.Required("ts"): vol.Coerce(float),
+            vol.Optional("group_id"): str,
+            vol.Optional("drift_ppm"): vol.Any(None, vol.Coerce(float)),
+            vol.Required("results"): [_RESULT_SCHEMA],
+        },
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_save_measurement(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    sessions = [s for s in await _load_sessions(hass) if s.get("id") != msg["session"]["id"]]
+    sessions.append(msg["session"])
+    sessions = sessions[-MAX_SESSIONS:]
+    await _store(hass).async_save({"sessions": sessions})
+    connection.send_result(msg["id"], {"count": len(sessions)})
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "sendspin_sync/delete_measurement", vol.Required("session_id"): str}
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_delete_measurement(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    sessions = [s for s in await _load_sessions(hass) if s.get("id") != msg["session_id"]]
+    await _store(hass).async_save({"sessions": sessions})
+    connection.send_result(msg["id"], {"count": len(sessions)})
 
 
 # --- websocket ---------------------------------------------------------------
@@ -206,7 +291,9 @@ def _state_payload(hass: HomeAssistant, rt: RuntimeData) -> dict[str, Any]:
         "groups": groups,
         "session": session.as_dict() if session else None,
         "last_report": rt.sessions.last_report,
-        "signal_url": f"{SIGNAL_PATH}chirp.wav",
+        "signal_url": f"{SIGNAL_PATH}noise.wav?v={_SIGNAL_CACHE['noise'][1]}"
+        if "noise" in _SIGNAL_CACHE
+        else None,
     }
 
 
@@ -222,6 +309,7 @@ async def ws_state(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
         return
     if msg["refresh"]:
         await rt.coordinator.async_refresh()
+    await get_signal(hass, "noise")
     rt.sessions.touch()
     connection.send_result(msg["id"], _state_payload(hass, rt))
 
@@ -243,7 +331,7 @@ def _register_services(hass: HomeAssistant) -> None:
 
     async def start(call: ServiceCall) -> ServiceResponse:
         rt = _runtime(hass)
-        signal = call.data.get("signal", "chirp")
+        signal = call.data.get("signal", "noise")
         return await run(
             rt.sessions.start(
                 call.data["group_id"],
@@ -277,7 +365,7 @@ def _register_services(hass: HomeAssistant) -> None:
         vol.Schema(
             {
                 vol.Required("group_id"): cv.string,
-                vol.Optional("signal", default="chirp"): vol.In(["chirp", "clicks", "none"]),
+                vol.Optional("signal", default="noise"): vol.In(["noise", "chirp", "clicks", "none"]),
                 vol.Optional("volume"): volume_schema,
             }
         ),

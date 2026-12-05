@@ -96,7 +96,7 @@
         },
         "signal": {
           "name": "Signal",
-          "description": "chirp = chirp train for microphone measurement, clicks = click track for listening, none = no signal (keep your own music)."
+          "description": "noise = band-limited noise for the microphone measurement, chirp = chirp train, clicks = click track for listening, none = no signal (keep your own music)."
         },
         "volume": {
           "name": "Test volume",

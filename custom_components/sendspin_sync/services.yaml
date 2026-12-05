@@ -6,10 +6,11 @@ start_session:
       selector:
         text:
     signal:
-      default: chirp
+      default: noise
       selector:
         select:
           options:
+            - noise
             - chirp
             - clicks
             - none

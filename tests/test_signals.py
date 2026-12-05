@@ -30,3 +30,11 @@ def test_measurement_gaps_are_not_periodic():
     gaps = [b - a for a, b in zip(onsets, onsets[1:])]
     assert len(gaps) > 20
     assert len(set(round(g / 160) for g in gaps)) > 10  # many distinct spacings
+
+
+def test_noise_signal_format_and_tag():
+    data = signals.render_noise(5, use_numpy=False)
+    assert data == signals.render_noise(5, use_numpy=False)
+    assert _read(data) == (24000, 1, 2, 5 * 24000)
+    assert signals.content_tag(data) == signals.content_tag(data) and len(signals.content_tag(data)) == 12
+    assert "noise" in signals.SIGNALS

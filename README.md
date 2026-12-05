@@ -102,7 +102,7 @@ and paste it. It is validated against the Music Assistant API.
 
 - **Poll interval**: how often groups, players and delays are read (default 30 s).
 - **Home Assistant URL for Music Assistant**: base URL Music Assistant uses to fetch
-  the test signal (`/api/sendspin_sync/signal/chirp.wav` or `clicks.wav`, no authentication, contains
+  the test signal (`/api/sendspin_sync/signal/noise.wav`, `chirp.wav` or `clicks.wav`, no authentication, contains
   only generated tones). Defaults to Home Assistant's internal URL. If Music Assistant
   runs as an add-on with host networking, `http://127.0.0.1:8123` also works.
 
@@ -128,30 +128,85 @@ The card follows the Home Assistant language (English and Norwegian Bokmål).
    player immediately.
 4. Press *Stop and restore*.
 
-### Microphone measurement
+### Calibrate speakers (microphone)
 
-1. Stand where you usually listen, keep the room quiet, press *Start measurement*.
-2. The card plays a chirp signal to the group and records every player alone, in the
-   order A B C C B A, about 3.5 s per step.
-3. It cross-correlates each recording with the known signal to find when each player is
-   heard, then proposes values: the earliest player gets 0 ms, every later player gets
-   as much compensation as it is late. Existing values are taken into account.
-   Recordings that are too quiet or ambiguous are discarded.
-4. Review the table and press *Apply proposal*. Measure once more to confirm: the
-   difference between first and last player should now be a few milliseconds.
+Speakers in a sync group are often in different rooms or on different floors, so
+they are measured one at a time while you walk around with the phone.
 
-Values cannot be negative, so a player that is heard too early cannot be held back;
-calibration advances the late players instead. The microphone audio is processed in the
-browser and never leaves the device.
+1. Pick the sync group, untick speakers you do not want to measure, press
+   *Start calibration*. The card measures the background noise for 1.5 s, then a
+   quiet test noise starts on the group. Only the speaker you are at is audible;
+   the others are turned down to volume 0 (they keep playing silently, so all of
+   them stay on one timeline).
+2. For each speaker: go to it, hold the phone about **1 m in front of it** (the same
+   distance for every speaker: sound needs 2.9 ms per metre) and press *Measure*.
+   The card records 2 s windows until it has 4 consistent ones (or gives up after
+   25 s, 50 s with *Longer measurement*) and shows the quality: good, OK or poor.
+   Then *Next speaker*.
+3. After the last speaker you can measure the first one again (recommended): it
+   pins the drift of the phone's clock over the walk.
+4. *Finish* restores every player and shows the proposed delays: the earliest
+   speaker gets 0 ms, every later one as much compensation as it is late. Existing
+   delays are taken into account. *Apply proposal* saves them.
 
-A player that is a member of several sync groups has one delay for all of them. The card
-warns about this.
+Keep the screen on during the walk (the card asks for a wake lock). If the browser
+suspends the recording the card stops and asks you to start again.
+
+Every calibration is stored in Home Assistant (`.storage/sendspin_sync.measurements`).
+To re-measure one speaker later, or add a new one, calibrate it together with any
+one speaker that was measured before: sessions are linked through shared speakers
+and solved together (least squares). Speakers that are not linked to the others are
+reported and get no proposal.
+
+#### How the measurement works
+
+- **Signal:** 6 minutes of pseudo-random noise, band-limited to 1.5–8 kHz, at about
+  -15 dBFS. Above most of the energy of voices, TV and music, continuous and
+  aperiodic, so every 2 s window has a unique match and ~40 dB of matched-filter
+  processing gain.
+- **Matched filter:** the recording is resampled to 16 kHz, impulsive frames
+  (shouts, bangs, clatter: 10 ms frames more than 8× the window's median in-band
+  energy) are cut out, and the window is cross-correlated with the reference in the
+  frequency domain, limited to the signal band (zero phase, no delay bias) with
+  partial (PHAT-β) whitening. The analytic envelope's peak gives the arrival time.
+- **Per window:** rejected for clipping, more than 50 % gated frames, or a weak peak
+  (peak-to-noise below 8, about twice what pure noise produces, or peak-to-sidelobe
+  below 1.6 outside ±60 ms of echoes).
+- **Per speaker:** median and MAD of the accepted windows; only windows within
+  max(2.5 ms, 3σ) count, and they must be a majority. good = 4 within 1 ms MAD,
+  OK = 2 within 2.5 ms, otherwise poor: *too much noise*, no proposal.
+- **Across the walk:** one least-squares fit of all accepted windows with one
+  latency per speaker and a common clock-drift term (phone vs server clock).
+  The phone's own input latency is the same for every speaker in a session and
+  cancels.
+
+Why not measure each speaker on its own stream? Music Assistant does not expose
+when a stream's first sample is scheduled on the Sendspin timeline, and the browser
+cannot read the Sendspin clock without joining as a Sendspin client. One continuous
+group stream gives all speakers the same timeline instead.
+
+#### Error budget (typical)
+
+| Source | Size |
+|---|---|
+| Matched filter per window (simulated, down to -20 dB SNR in-band babble/TV) | < 0.1 ms |
+| Phone clock drift after correction (5–10 ppm residual over a 3 min walk) | ~1 ms (less with the final check) |
+| Distance to the speaker (1 m ± 0.3 m) | ±0.9 ms |
+| Linking a later session through a shared speaker | ~0.5 ms per link |
+| **Total** | **about ±2 ms** |
+
+Offline tests (`tests/js/noise-robustness.test.mjs`, `tests/js/walk-sim.test.mjs`)
+mix the real signal, simulated room echo and babble/child speech, music, TV noise and
+impulsive bursts at +10 to -30 dB, plus phone clock drift, input-latency jitter and
+different distances. Accepted estimates stay within 0.1 ms per speaker and 1 ms end
+to end; when nothing usable is heard (-30 dB babble or TV) the speaker is rejected
+instead of getting a wrong value.
 
 ## Services
 
 | Service | Fields | What it does |
 | --- | --- | --- |
-| `sendspin_sync.start_session` | `group_id`, `signal` (`chirp`, `clicks`, `none`), `volume` | Save state, set test volume, play the signal to the group (looped) |
+| `sendspin_sync.start_session` | `group_id`, `signal` (`noise`, `chirp`, `clicks`, `none`), `volume` | Save state, set test volume, play the signal to the group (looped) |
 | `sendspin_sync.solo` | `group_id`, `player_id` (empty = all) | Turn every other member down to volume 0 (mute only as fallback) |
 | `sendspin_sync.set_volume` | `group_id`, `volume` | Change the test volume |
 | `sendspin_sync.stop_session` | `group_id` (optional) | Stop the signal and restore everything; returns warnings |
@@ -174,7 +229,7 @@ Only one session runs at a time. An idle session is restored automatically after
 ```sh
 pip install -r requirements_test.txt
 python -m pytest            # MA client, login/token exchange, session save/restore, models, signals (MA is mocked)
-node --test tests/js/sync-math.test.mjs   # delay math and end-to-end correlation
+node --test "tests/js/*.test.mjs"  # delay math, noise robustness sweep, room-to-room walk simulation
 python tests/ha_harness/harness.py        # inside a Home Assistant environment: config flows
                                           # (login, callback, reauth, manual), entities, services, views
 ```

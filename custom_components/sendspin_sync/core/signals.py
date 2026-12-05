@@ -5,12 +5,19 @@ pseudo-random gaps. Every 2-3 s window is wideband (sharp correlation peak,
 sub-ms resolution) and its gap pattern occurs only once in the file, so
 cross-correlation has no modulo ambiguity.
 
+``noise``: 6 minutes of pseudo-random noise band-limited to 1.5-8 kHz
+(24 kHz WAV), long enough that a room-to-room calibration walk normally
+never reaches the loop point. Continuous and aperiodic, so the matched filter gets the full
+processing gain of every window, above the band where TV, music and voices
+carry most of their energy. Used by the microphone measurement.
+
 ``clicks``: an evenly spaced click track (accent every 4th) for listening by
 ear in manual mode. Not meant for measurement.
 """
 
 from __future__ import annotations
 
+import hashlib
 import io
 import math
 import random
@@ -22,13 +29,80 @@ MEASURE_SECONDS = 60
 CLICK_SECONDS = 120
 MEASURE_SEED = 20261205
 
-SIGNALS = ("chirp", "clicks")
+SIGNALS = ("noise", "chirp", "clicks")
+NOISE_RATE = 24000
+NOISE_SECONDS = 360
+NOISE_SEED = 20261206
+NOISE_BAND = (1500.0, 8000.0)
 
 
-def _to_wav(samples: list[float], sample_rate: int = SAMPLE_RATE) -> bytes:
-    pcm = struct.pack(
-        f"<{len(samples)}h", *(int(max(-1.0, min(1.0, s)) * 32767) for s in samples)
-    )
+def _biquad(x: list[float], kind: str, freq: float, rate: int, q: float = 0.7071) -> list[float]:
+    """RBJ biquad, in place friendly (returns a new list)."""
+    w0 = 2 * math.pi * freq / rate
+    alpha = math.sin(w0) / (2 * q)
+    cos = math.cos(w0)
+    if kind == "lp":
+        b0, b1, b2 = (1 - cos) / 2, 1 - cos, (1 - cos) / 2
+    else:
+        b0, b1, b2 = (1 + cos) / 2, -(1 + cos), (1 + cos) / 2
+    a0, a1, a2 = 1 + alpha, -2 * cos, 1 - alpha
+    b0, b1, b2, a1, a2 = b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0
+    y = [0.0] * len(x)
+    x1 = x2 = y1 = y2 = 0.0
+    for i, v in enumerate(x):
+        out = b0 * v + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        x2, x1, y2, y1 = x1, v, y1, out
+        y[i] = out
+    return y
+
+
+def _noise_pcm_numpy(seconds: int, seed: int) -> bytes | None:
+    """Fast path (numpy ships with Home Assistant): FFT band mask."""
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    n = seconds * NOISE_RATE
+    x = np.random.default_rng(seed).standard_normal(n)
+    spec = np.fft.rfft(x)
+    freqs = np.fft.rfftfreq(n, 1 / NOISE_RATE)
+    lo, hi = NOISE_BAND
+    edge = 200.0
+    mask = np.clip((freqs - (lo - edge)) / edge, 0, 1) * np.clip(((hi + edge) - freqs) / edge, 0, 1)
+    y = np.fft.irfft(spec * mask, n)
+    y *= 0.18 / np.sqrt(np.mean(y * y))
+    fade = int(0.05 * NOISE_RATE)
+    env = np.minimum(1.0, np.minimum(np.arange(n) / fade, (n - 1 - np.arange(n)) / fade))
+    y = np.clip(y * env, -0.9, 0.9)
+    return (y * 32767).astype("<i2").tobytes()
+
+
+def noise_samples(seconds: int = NOISE_SECONDS, seed: int = NOISE_SEED) -> list[float]:
+    """Pure Python fallback (slow for long signals)."""
+    rng = random.Random(seed)
+    x = [rng.uniform(-1.0, 1.0) for _ in range(seconds * NOISE_RATE)]
+    lo, hi = NOISE_BAND
+    for _ in range(2):  # 4th order band-pass
+        x = _biquad(x, "hp", lo, NOISE_RATE)
+        x = _biquad(x, "lp", hi, NOISE_RATE)
+    rms = math.sqrt(sum(v * v for v in x) / len(x))
+    gain = 0.18 / rms  # about -15 dBFS RMS, crest factor kept by clipping at 0.9
+    fade = int(0.05 * NOISE_RATE)
+    n = len(x)
+    out = []
+    for i, v in enumerate(x):
+        env = min(1.0, i / fade, (n - 1 - i) / fade)
+        out.append(max(-0.9, min(0.9, v * gain * env)))
+    return out
+
+
+def _to_wav(samples: list[float] | bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
+    if isinstance(samples, bytes):
+        pcm = samples
+    else:
+        pcm = struct.pack(
+            f"<{len(samples)}h", *(int(max(-1.0, min(1.0, s)) * 32767) for s in samples)
+        )
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wav:
         wav.setnchannels(1)
@@ -85,8 +159,22 @@ def click_samples(seconds: int = CLICK_SECONDS) -> list[float]:
 
 
 def render(name: str) -> bytes:
+    if name == "noise":
+        return render_noise()
     if name == "chirp":
         return _to_wav(measurement_samples())
     if name == "clicks":
         return _to_wav(click_samples())
     raise KeyError(name)
+
+
+def render_noise(seconds: int = NOISE_SECONDS, use_numpy: bool = True) -> bytes:
+    pcm = _noise_pcm_numpy(seconds, NOISE_SEED) if use_numpy else None
+    if pcm is None:
+        return _to_wav(noise_samples(seconds), NOISE_RATE)
+    return _to_wav(pcm, NOISE_RATE)
+
+
+def content_tag(data: bytes) -> str:
+    """Short content hash, used to version the signal URL (browser cache)."""
+    return hashlib.sha1(data).hexdigest()[:12]
