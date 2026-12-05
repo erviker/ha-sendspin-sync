@@ -106,7 +106,7 @@
     },
     "solo": {
       "name": "Solo member",
-      "description": "Mute every member except one. Leave player_id empty to unmute all.",
+      "description": "Turn every member except one down to volume 0 (mute only for players without volume control). Leave player_id empty to hear all.",
       "fields": {
         "group_id": {
           "name": "Sync group",

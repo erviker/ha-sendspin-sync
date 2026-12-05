@@ -101,6 +101,7 @@ class FakeMa:
         self.auth_headers: list[str | None] = []
         self.fail: dict[str, int] = {}
         self.ignore_delete = False
+        self.fail_for: set[tuple[str, str]] = set()
         # token -> claims; MA stores tokens per user and checks every call
         self.tokens: dict[str, dict[str, Any]] = {
             TOKEN: {"jti": "t-admin", "role": "admin", "is_long_lived": True, "name": "manual"}
@@ -177,10 +178,15 @@ class FakeMa:
             pid = a["player_id"]
             if pid not in self.delays:
                 raise KeyError(pid)
-            entries = [{"key": "enabled", "value": True}]
+            # like MA: entry *definitions*, value is never filled in here
+            entries = [{"key": "enabled", "value": None, "default_value": True}]
             if self.delays[pid] is not None:
-                entries.append({"key": "sendspin_static_delay", "value": self.delays[pid], "default_value": 0})
+                entries.append({"key": "sendspin_static_delay", "value": None, "default_value": 0})
             return entries
+        if command == "config/players/get_value":
+            if a["key"] != "sendspin_static_delay" or self.delays.get(a["player_id"]) is None:
+                raise KeyError(a["key"])
+            return self.delays[a["player_id"]]
         if command == "config/players/save":
             self.delays[a["player_id"]] = a["values"]["sendspin_static_delay"]
             return {}
@@ -250,6 +256,9 @@ class FakeMa:
             command = body["command"]
             if command in self.fail:
                 return web.Response(status=self.fail[command], text="boom")
+            args = body.get("args") or {}
+            if (command, args.get("player_id")) in self.fail_for:
+                return web.Response(status=500, text="Internal server error")
             try:
                 result = self.handle(command, body.get("args") or {}, token)
             except LookupError:

@@ -244,9 +244,14 @@ export function selectArrivals(windows, { minConfidence = 1.5, minRms = 0.002, p
  * so the earliest player gets 0 and every later player is advanced by how
  * much later it is.
  *
+ * A member whose repeated recordings disagree by more than `maxSpreadMs` was
+ * probably not heard (another speaker, echo or noise was correlated instead).
+ * It is marked unreliable, keeps its current value and does not anchor the
+ * others.
+ *
  * @param members [{id, arrivalsMs: number[], currentDelayMs}]
  */
-export function proposeDelays(members) {
+export function proposeDelays(members, { maxSpreadMs = 10 } = {}) {
   const measured = members.filter((m) => m.arrivalsMs && m.arrivalsMs.length > 0)
   if (measured.length === 0) return { rows: [], spreadBeforeMs: 0 }
   const rows = measured.map((m) => {
@@ -260,13 +265,18 @@ export function proposeDelays(members) {
       repeatSpreadMs: m.arrivalsMs.length > 1 ? Math.max(...m.arrivalsMs) - Math.min(...m.arrivalsMs) : 0
     }
   })
-  const earliest = Math.min(...rows.map((r) => r.intrinsicMs))
-  const firstArrival = Math.min(...rows.map((r) => r.arrivalMs))
-  const lastArrival = Math.max(...rows.map((r) => r.arrivalMs))
+  for (const r of rows) r.reliable = r.repeatSpreadMs <= maxSpreadMs
+  const reliable = rows.filter((r) => r.reliable)
+  const basis = reliable.length ? reliable : rows
+  const earliest = Math.min(...basis.map((r) => r.intrinsicMs))
+  const firstArrival = Math.min(...basis.map((r) => r.arrivalMs))
+  const lastArrival = Math.max(...basis.map((r) => r.arrivalMs))
   for (const r of rows) {
     r.relativeMs = r.arrivalMs - firstArrival
-    r.proposedMs = Math.max(0, Math.min(MAX_DELAY_MS, Math.round(r.intrinsicMs - earliest)))
+    r.proposedMs = r.reliable
+      ? Math.max(0, Math.min(MAX_DELAY_MS, Math.round(r.intrinsicMs - earliest)))
+      : r.currentDelayMs
     r.changeMs = r.proposedMs - r.currentDelayMs
   }
-  return { rows, spreadBeforeMs: lastArrival - firstArrival }
+  return { rows, reliableCount: reliable.length, spreadBeforeMs: lastArrival - firstArrival }
 }

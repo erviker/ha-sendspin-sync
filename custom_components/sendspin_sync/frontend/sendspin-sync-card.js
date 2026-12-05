@@ -8,7 +8,7 @@ import {
   prepareReference,
   proposeDelays,
   selectArrivals
-} from './sync-math.js?v=0.1.0'
+} from './sync-math.js?v=0.1.1'
 
 const STRINGS = {
   en: {
@@ -37,7 +37,7 @@ const STRINGS = {
     all: 'All',
     running_other: (g) => `A session is running for ${g}.`,
     measure: 'Measure with microphone',
-    measure_help: 'Stand where you normally listen and hold the phone still. Each player is played alone in turn while the phone records. Keep the room quiet.',
+    measure_help: 'Stand where you normally listen and hold the phone still. Every speaker in the group must be clearly audible there. Each player is played alone in turn (the others are turned down) while the phone records. Keep the room quiet.',
     measure_start: 'Start measurement',
     insecure: 'The microphone needs a secure connection. Open Home Assistant over HTTPS (or the companion app) to measure.',
     no_mic: 'This browser does not give access to the microphone.',
@@ -50,7 +50,7 @@ const STRINGS = {
     too_quiet: (name) => `A recording of ${name} was too quiet and was ignored. Raise the test volume or move closer.`,
     low_conf: (name) => `A recording of ${name} was uncertain (echo or noise) and was ignored.`,
     not_measured: (name) => `${name} could not be measured. Measure again.`,
-    drift: (name, ms) => `${name} moved ${ms} ms between its two recordings. The stream may have restarted; measure again if results look wrong.`,
+    drift: (name, ms) => `${name} gave different results in its two recordings (${ms} ms apart). It was probably not heard clearly, so it is left unchanged. Check that it plays and is audible here, then measure again.`,
     results: 'Result',
     col_player: 'Player',
     col_offset: 'Heard after first',
@@ -89,7 +89,7 @@ const STRINGS = {
     all: 'Alle',
     running_other: (g) => `En økt kjører for ${g}.`,
     measure: 'Mål med mikrofon',
-    measure_help: 'Stå der du vanligvis lytter og hold telefonen i ro. Hver spiller spilles alene etter tur mens telefonen tar opp. Hold det stille i rommet.',
+    measure_help: 'Stå der du vanligvis lytter og hold telefonen i ro. Alle høyttalerne i gruppen må høres tydelig der. Hver spiller spilles alene etter tur (de andre skrus ned) mens telefonen tar opp. Hold det stille i rommet.',
     measure_start: 'Start måling',
     insecure: 'Mikrofonen krever sikker tilkobling. Åpne Home Assistant over HTTPS (eller i appen) for å måle.',
     no_mic: 'Denne nettleseren gir ikke tilgang til mikrofonen.',
@@ -102,7 +102,7 @@ const STRINGS = {
     too_quiet: (name) => `Et opptak av ${name} var for svakt og ble forkastet. Skru opp testvolumet eller gå nærmere.`,
     low_conf: (name) => `Et opptak av ${name} var usikkert (ekko eller støy) og ble forkastet.`,
     not_measured: (name) => `${name} kunne ikke måles. Mål på nytt.`,
-    drift: (name, ms) => `${name} flyttet seg ${ms} ms mellom de to opptakene. Strømmen kan ha startet på nytt; mål igjen hvis resultatet virker feil.`,
+    drift: (name, ms) => `${name} ga ulike resultater i de to opptakene (${ms} ms fra hverandre). Den ble trolig ikke hørt tydelig og blir ikke endret. Sjekk at den spiller og høres her, og mål på nytt.`,
     results: 'Resultat',
     col_player: 'Spiller',
     col_offset: 'Høres etter første',
@@ -366,7 +366,7 @@ class SendspinSyncCard extends HTMLElement {
       )
       for (const r of proposal.rows) {
         const m = members.find((x) => x.player_id === r.id)
-        if (r.repeatSpreadMs > 5) warnings.push(this.t('drift', m.name, r.repeatSpreadMs.toFixed(1)))
+        if (!r.reliable) warnings.push(this.t('drift', m.name, r.repeatSpreadMs.toFixed(1)))
         if (!m.delay_supported && r.proposedMs > 0) warnings.push(this.t('cannot_adjust', m.name))
       }
       this._results = { groupId: group.group_id, proposal, warnings: [...new Set(warnings)] }
@@ -407,7 +407,7 @@ class SendspinSyncCard extends HTMLElement {
     if (!this._results || !group) return
     for (const r of this._results.proposal.rows) {
       const m = group.members.find((x) => x.player_id === r.id)
-      if (!m?.entity_id || !m.delay_supported || r.proposedMs === this._delayOf(m)) continue
+      if (!r.reliable || !m?.entity_id || !m.delay_supported || r.proposedMs === this._delayOf(m)) continue
       await this._hass.callService('number', 'set_value', { entity_id: m.entity_id, value: r.proposedMs })
     }
     this._results = null
@@ -500,13 +500,13 @@ class SendspinSyncCard extends HTMLElement {
     if (!r || r.groupId !== group?.group_id) return ''
     const name = (id) => group.members.find((m) => m.player_id === id)?.name || id
     const rows = r.proposal.rows
-      .map((x) => `<tr><td>${esc(name(x.id))}</td><td>${x.relativeMs.toFixed(1)} ms</td><td>${x.currentDelayMs} ms</td><td><b>${x.proposedMs} ms</b></td></tr>`)
+      .map((x) => `<tr><td>${esc(name(x.id))}</td><td>${x.reliable ? x.relativeMs.toFixed(1) + ' ms' : '?'}</td><td>${x.currentDelayMs} ms</td><td><b>${x.reliable ? x.proposedMs + ' ms' : '–'}</b></td></tr>`)
       .join('')
     return `<h3>${esc(this.t('results'))}</h3>
       <p>${esc(this.t('spread', r.proposal.spreadBeforeMs.toFixed(1)))}</p>
       <table><tr><th>${esc(this.t('col_player'))}</th><th>${esc(this.t('col_offset'))}</th><th>${esc(this.t('col_now'))}</th><th>${esc(this.t('col_new'))}</th></tr>${rows}</table>
       ${r.warnings.map((w) => `<p class="warn">${esc(w)}</p>`).join('')}
-      ${r.proposal.rows.length >= 2 ? `<button data-act="apply" class="primary">${esc(this.t('apply'))}</button>` : ''}`
+      ${r.proposal.reliableCount >= 2 ? `<button data-act="apply" class="primary">${esc(this.t('apply'))}</button>` : ''}`
   }
 
   _bind() {

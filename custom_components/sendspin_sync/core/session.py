@@ -217,12 +217,20 @@ class SessionManager:
             raise SessionError(f"The running session is for '{self.session.group_name}', not {group_id}")
         return self.session
 
-    async def _unmute(self, member: str, session: Session) -> None:
+    def _audible_level(self, member: str, session: Session) -> int:
         if session.volume is not None:
-            await self._client.volume_set(member, session.volume)
-        elif member in session.muted_by_volume:
-            level = session.volumes.get(member, (None, None))[0]
-            await self._client.volume_set(member, level if level is not None else 30)
+            return session.volume
+        level = session.volumes.get(member, (None, None))[0]
+        return level if level else 30
+
+    async def _unmute(self, member: str, session: Session) -> None:
+        """Make a member audible: test volume and not muted.
+
+        Solo is done with volume, not mute: some Sendspin clients implement
+        mute by muting the whole system sink, and mute support varies, while
+        every player has volume. Mute is only cleared here.
+        """
+        await self._client.volume_set(member, self._audible_level(member, session))
         session.muted_by_volume.discard(member)
         try:
             await self._client.volume_mute(member, False)
@@ -230,11 +238,12 @@ class SessionManager:
             pass
 
     async def _mute(self, member: str, session: Session) -> None:
+        """Silence a member for solo: volume 0, mute only if volume fails."""
         try:
-            await self._client.volume_mute(member, True)
-        except MaCommandError:
             await self._client.volume_set(member, 0)
             session.muted_by_volume.add(member)
+        except MaCommandError:
+            await self._client.volume_mute(member, True)
 
     async def solo(self, group_id: str | None, player_id: str | None) -> Session:
         async with self._lock:
@@ -335,19 +344,34 @@ class SessionManager:
         if snap.repeat_mode:
             await attempt("repeat mode", self._client.queue_repeat(gid, snap.repeat_mode))
 
+        rebuilt = False
         if originals_present:
-            for item in items:
-                if _item_id(item) not in snap.item_ids and _item_id(item):
-                    await attempt("remove test signal", self._client.delete_item(gid, _item_id(item)))
             if snap.state == "playing" and snap.current_item_id:
+                # move playback off the test item first: MA ignores deleting an
+                # item that is loaded in the player's buffer
                 await attempt(
                     "resume playback",
                     self._client.play_index(gid, snap.current_item_id, int(snap.elapsed)),
                 )
+            for item in items:
+                if _item_id(item) and _item_id(item) not in snap.item_ids:
+                    await attempt("remove test signal", self._client.delete_item(gid, _item_id(item)))
+            try:
+                left = [
+                    i for i in await self._client.queue_items(gid) if _item_id(i) not in snap.item_ids
+                ]
+            except MaError:
+                left = []
+            if left and snap.state != "playing" and snap.uris:
+                # the stopped test item is still "in buffer": rebuild the same items
+                await attempt("clear queue", self._client.queue_clear(gid))
+                await attempt("rebuild queue", self._client.play_media(gid, snap.uris, "add"))
+                rebuilt = True
         elif snap.uris:
             warnings.append("MA cleared the finished queue; it was rebuilt (playback position lost)")
             await attempt("clear queue", self._client.queue_clear(gid))
             await attempt("rebuild queue", self._client.play_media(gid, snap.uris, "add"))
+            rebuilt = True
         else:
             await attempt("clear queue", self._client.queue_clear(gid))
 
@@ -355,7 +379,7 @@ class SessionManager:
             after = await self._client.queue_items(gid)
         except MaError:
             return
-        if originals_present:
+        if originals_present and not rebuilt:
             leftover = [i for i in after if _item_id(i) not in snap.item_ids]
         else:
             leftover = after if len(after) != len(snap.uris) else []

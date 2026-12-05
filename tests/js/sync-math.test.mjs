@@ -94,6 +94,20 @@ test('proposeDelays: already in sync keeps delays, ignores unmeasured, clamps', 
   assert.equal(clamped.rows.find((r) => r.id === 'y').proposedMs, 5000)
 })
 
+test('proposeDelays: a member whose recordings disagree is left unchanged', () => {
+  // The case from a real run: one speaker was not heard, so its two windows
+  // matched noise at unrelated offsets and produced a huge bogus proposal.
+  const { rows, reliableCount } = proposeDelays([
+    { id: 'kitchen', arrivalsMs: [1200.1, 1200.6], currentDelayMs: 0 },
+    { id: 'office', arrivalsMs: [409.0, 1950.0], currentDelayMs: 300 }
+  ])
+  assert.equal(reliableCount, 1)
+  const office = rows.find((r) => r.id === 'office')
+  assert.equal(office.reliable, false)
+  assert.equal(office.proposedMs, 300)
+  assert.equal(rows.find((r) => r.id === 'kitchen').proposedMs, 0)
+})
+
 test('selectArrivals drops quiet and uncertain windows and unwraps loops', () => {
   const { arrivals, rejected } = selectArrivals(
     [

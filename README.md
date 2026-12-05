@@ -152,7 +152,7 @@ warns about this.
 | Service | Fields | What it does |
 | --- | --- | --- |
 | `sendspin_sync.start_session` | `group_id`, `signal` (`chirp`, `clicks`, `none`), `volume` | Save state, set test volume, play the signal to the group (looped) |
-| `sendspin_sync.solo` | `group_id`, `player_id` (empty = all) | Mute every member except one |
+| `sendspin_sync.solo` | `group_id`, `player_id` (empty = all) | Turn every other member down to volume 0 (mute only as fallback) |
 | `sendspin_sync.set_volume` | `group_id`, `volume` | Change the test volume |
 | `sendspin_sync.stop_session` | `group_id` (optional) | Stop the signal and restore everything; returns warnings |
 | `sendspin_sync.refresh` | | Re-read Music Assistant |

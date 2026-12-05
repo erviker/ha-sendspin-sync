@@ -106,7 +106,7 @@
     },
     "solo": {
       "name": "Solo medlem",
-      "description": "Demper alle medlemmer unntatt ett. La player_id stå tom for å slå på alle.",
+      "description": "Skrur alle medlemmer unntatt ett ned til volum 0 (demping bare for spillere uten volumkontroll). La player_id stå tom for å høre alle.",
       "fields": {
         "group_id": {
           "name": "Synkgruppe",

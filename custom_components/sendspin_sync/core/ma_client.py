@@ -105,16 +105,17 @@ class MaClient:
 
         The config entry only exists while the Sendspin client is connected
         and announces delay support, so a missing entry means unsupported or
-        offline right now.
+        offline right now. ``get_entries`` returns entry *definitions* (their
+        ``value`` is always empty), so the stored value is read separately.
         """
         entries = await self.command("config/players/get_entries", player_id=target_id)
-        for entry in entries or []:
-            if entry.get("key") == DELAY_KEY:
-                value = entry.get("value")
-                if value is None:
-                    value = entry.get("default_value")
-                return True, int(value) if value is not None else 0
-        return False, None
+        entry = next((e for e in entries or [] if e.get("key") == DELAY_KEY), None)
+        if entry is None:
+            return False, None
+        value = await self.command("config/players/get_value", player_id=target_id, key=DELAY_KEY)
+        if value is None:
+            value = entry.get("default_value")
+        return True, int(value) if value is not None else 0
 
     async def set_delay(self, target_id: str, delay_ms: float) -> int:
         value = clamp_delay(delay_ms)

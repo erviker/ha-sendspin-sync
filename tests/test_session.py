@@ -37,20 +37,30 @@ async def test_start_plays_signal_into_group_queue_and_sets_test_volume(env):
     assert [i["name"] for i in fake.queues["syncgroup_one"]["items"]][0:2] == ["lib://a", play["media"]]
 
 
-async def test_solo_mutes_others_with_volume_fallback(env):
+async def test_solo_uses_volume_not_mute(env):
     fake, mgr = env
-    fake.no_mute.add("up_office")
     await mgr.start("syncgroup_one", "chirp", 30)
+    fake.calls.clear()
     await mgr.solo("syncgroup_one", "up_kitchen")
-    assert fake.player("up_kitchen")["volume_muted"] is False
+    assert fake.player("up_kitchen")["volume_level"] == 30
     assert fake.player("up_office")["volume_level"] == 0
+    assert fake.player("up_office")["volume_muted"] is False  # never muted for solo
+    assert not any(c == "players/cmd/volume_mute" and a["muted"] for c, a in fake.calls)
     await mgr.solo("syncgroup_one", "up_office")
     assert fake.player("up_office")["volume_level"] == 30
-    assert fake.player("up_kitchen")["volume_muted"] is True
+    assert fake.player("up_kitchen")["volume_level"] == 0
     await mgr.solo("syncgroup_one", None)
-    assert fake.player("up_kitchen")["volume_muted"] is False
+    assert fake.player("up_kitchen")["volume_level"] == 30
     with pytest.raises(SessionError):
         await mgr.solo("syncgroup_one", "up_laptop")
+
+
+async def test_solo_falls_back_to_mute_without_volume_control(env):
+    fake, mgr = env
+    await mgr.start("syncgroup_one", None, 30)
+    fake.fail_for = {("players/cmd/volume_set", "up_office")}
+    await mgr.solo("syncgroup_one", "up_kitchen")
+    assert fake.player("up_office")["volume_muted"] is True
 
 
 async def test_stop_restores_volume_mute_and_playing_queue(env):
@@ -126,10 +136,11 @@ async def test_idle_session_auto_restores(env):
     assert volumes(fake) == before
 
 
-async def test_restore_warns_when_test_item_survives(env):
+async def test_restore_rebuilds_when_ma_ignores_delete(env):
     fake, mgr = env
-    fake.add_queue("syncgroup_one", ["lib://a"], current=0, state="idle")
-    fake.ignore_delete = True  # MA ignores deletes of buffered items
+    fake.add_queue("syncgroup_one", ["lib://a", "lib://b"], current=0, state="idle")
+    fake.ignore_delete = True  # MA ignores deletes of items still in the buffer
     await mgr.start("syncgroup_one", "chirp", 30)
     report = await mgr.stop()
-    assert any("differs" in w for w in report["warnings"])
+    assert [i["name"] for i in fake.queues["syncgroup_one"]["items"]] == ["lib://a", "lib://b"]
+    assert report["warnings"] == []
