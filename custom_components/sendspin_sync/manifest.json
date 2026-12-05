@@ -1,0 +1,15 @@
+{
+  "domain": "sendspin_sync",
+  "name": "Sendspin Sync",
+  "after_dependencies": ["music_assistant"],
+  "codeowners": ["@erviker"],
+  "config_flow": true,
+  "dependencies": ["frontend", "http", "websocket_api"],
+  "documentation": "https://github.com/erviker/ha-sendspin-sync",
+  "integration_type": "service",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/erviker/ha-sendspin-sync/issues",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "0.1.0"
+}

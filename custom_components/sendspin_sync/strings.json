@@ -1,0 +1,126 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to Music Assistant",
+        "description": "Enter the Music Assistant server URL and a long-lived access token. Create the token in the Music Assistant web UI from your user profile (long-lived access tokens). The user must be an administrator to change player settings. Tokens expire after one year; you will then be asked for a new one.",
+        "data": {
+          "url": "Music Assistant URL",
+          "token": "Token"
+        },
+        "data_description": {
+          "url": "Pre-filled from the Music Assistant integration when present, e.g. http://localhost:8095.",
+          "token": "Stored only in this Home Assistant config entry."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Music Assistant token rejected",
+        "description": "Enter a new Music Assistant token.",
+        "data": {
+          "token": "Token"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure Music Assistant connection",
+        "data": {
+          "url": "Music Assistant URL",
+          "token": "Token"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Music Assistant rejected the token.",
+      "cannot_connect": "Could not reach Music Assistant at that URL.",
+      "unknown": "Unexpected response from Music Assistant (see the log)."
+    },
+    "abort": {
+      "single_instance_allowed": "Already configured.",
+      "reauth_successful": "Token updated.",
+      "reconfigure_successful": "Connection updated."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Sendspin Sync options",
+        "data": {
+          "scan_interval": "Poll interval",
+          "signal_base_url": "Home Assistant URL for Music Assistant"
+        },
+        "data_description": {
+          "scan_interval": "How often player delays and groups are read from Music Assistant.",
+          "signal_base_url": "Base URL Music Assistant uses to download the calibration test signal from Home Assistant. Defaults to Home Assistant's internal URL."
+        }
+      }
+    }
+  },
+  "entity": {
+    "number": {
+      "static_delay": {
+        "name": "Sync delay"
+      }
+    }
+  },
+  "services": {
+    "start_session": {
+      "name": "Start calibration session",
+      "description": "Save every member's volume, mute and queue state, set a test volume and optionally play a test signal to the sync group.",
+      "fields": {
+        "group_id": {
+          "name": "Sync group",
+          "description": "Music Assistant player ID of the sync group."
+        },
+        "signal": {
+          "name": "Signal",
+          "description": "maaling = chirp train for microphone measurement, klikk = click track for listening, ingen = no signal (keep your own music)."
+        },
+        "volume": {
+          "name": "Test volume",
+          "description": "Volume (0-100) set on every member during the session."
+        }
+      }
+    },
+    "solo": {
+      "name": "Solo member",
+      "description": "Mute every member except one. Leave player_id empty to unmute all.",
+      "fields": {
+        "group_id": {
+          "name": "Sync group",
+          "description": "Sync group of the running session."
+        },
+        "player_id": {
+          "name": "Player",
+          "description": "Music Assistant player ID of the member to hear alone."
+        }
+      }
+    },
+    "set_volume": {
+      "name": "Set test volume",
+      "description": "Change the test volume of the running session.",
+      "fields": {
+        "group_id": {
+          "name": "Sync group",
+          "description": "Sync group of the running session."
+        },
+        "volume": {
+          "name": "Volume",
+          "description": "Volume 0-100."
+        }
+      }
+    },
+    "stop_session": {
+      "name": "Stop calibration session",
+      "description": "Stop the test signal and restore every member's volume, mute and queue.",
+      "fields": {
+        "group_id": {
+          "name": "Sync group",
+          "description": "Optional, must match the running session."
+        }
+      }
+    },
+    "refresh": {
+      "name": "Refresh",
+      "description": "Re-read groups, players and delays from Music Assistant."
+    }
+  }
+}

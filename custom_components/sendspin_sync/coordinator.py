@@ -1,0 +1,70 @@
+"""Polls MA for sync groups, Sendspin players and their static delays."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from dataclasses import dataclass, field
+from datetime import timedelta
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+
+from .const import CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL, DOMAIN
+from .core.ma_client import MaAuthError, MaClient, MaError
+from .core.model import (
+    SendspinPlayer,
+    SyncGroup,
+    build_groups,
+    build_sendspin_players,
+    delay_status,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+
+@dataclass
+class SyncData:
+    groups: list[SyncGroup] = field(default_factory=list)
+    players: dict[str, SendspinPlayer] = field(default_factory=dict)
+
+
+class SendspinSyncCoordinator(DataUpdateCoordinator[SyncData]):
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, client: MaClient) -> None:
+        super().__init__(
+            hass,
+            _LOGGER,
+            config_entry=entry,
+            name=DOMAIN,
+            update_interval=timedelta(
+                seconds=entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
+            ),
+        )
+        self.client = client
+
+    async def _async_update_data(self) -> SyncData:
+        try:
+            raw = await self.client.players()
+            groups = build_groups(raw)
+            players = build_sendspin_players(raw, groups)
+
+            async def fill(player: SendspinPlayer) -> None:
+                try:
+                    supported, value = await self.client.get_delay(player.target_id)
+                except MaAuthError:
+                    raise
+                except MaError as err:
+                    _LOGGER.debug("Delay for %s unavailable: %s", player.target_id, err)
+                    supported, value = False, None
+                player.delay_supported = supported
+                player.delay_ms = value
+                player.delay_status = delay_status(player)
+
+            await asyncio.gather(*(fill(p) for p in players.values()))
+        except MaAuthError as err:
+            raise ConfigEntryAuthFailed("Music Assistant rejected the token") from err
+        except MaError as err:
+            raise UpdateFailed(f"Music Assistant: {err}") from err
+        return SyncData(groups=groups, players=players)

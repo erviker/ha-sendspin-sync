@@ -1,0 +1,126 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Koble til Music Assistant",
+        "description": "Oppgi adressen til Music Assistant-serveren og et langtidsgyldig tilgangstoken. Lag tokenet i Music Assistant-nettgrensesnittet fra brukerprofilen din (langtidsgyldige tilgangstokener). Brukeren må være administrator for å endre spillerinnstillinger. Tokenet utløper etter ett år, og da blir du bedt om et nytt.",
+        "data": {
+          "url": "Music Assistant-adresse",
+          "token": "Token"
+        },
+        "data_description": {
+          "url": "Fylles ut fra Music Assistant-integrasjonen hvis den finnes, f.eks. http://localhost:8095.",
+          "token": "Lagres bare i denne Home Assistant-oppføringen."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Music Assistant avviste tokenet",
+        "description": "Oppgi et nytt Music Assistant-token.",
+        "data": {
+          "token": "Token"
+        }
+      },
+      "reconfigure": {
+        "title": "Endre tilkoblingen til Music Assistant",
+        "data": {
+          "url": "Music Assistant-adresse",
+          "token": "Token"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Music Assistant avviste tokenet.",
+      "cannot_connect": "Fikk ikke kontakt med Music Assistant på den adressen.",
+      "unknown": "Uventet svar fra Music Assistant (se loggen)."
+    },
+    "abort": {
+      "single_instance_allowed": "Allerede satt opp.",
+      "reauth_successful": "Tokenet er oppdatert.",
+      "reconfigure_successful": "Tilkoblingen er oppdatert."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Innstillinger for Sendspin Sync",
+        "data": {
+          "scan_interval": "Oppdateringsintervall",
+          "signal_base_url": "Home Assistant-adresse for Music Assistant"
+        },
+        "data_description": {
+          "scan_interval": "Hvor ofte forsinkelser og grupper leses fra Music Assistant.",
+          "signal_base_url": "Adressen Music Assistant bruker for å hente testsignalet fra Home Assistant. Standard er Home Assistants interne adresse."
+        }
+      }
+    }
+  },
+  "entity": {
+    "number": {
+      "static_delay": {
+        "name": "Synkforsinkelse"
+      }
+    }
+  },
+  "services": {
+    "start_session": {
+      "name": "Start kalibrering",
+      "description": "Lagrer volum, demping og kø for alle medlemmer, setter testvolum og spiller eventuelt et testsignal til synkgruppen.",
+      "fields": {
+        "group_id": {
+          "name": "Synkgruppe",
+          "description": "Music Assistant-spiller-ID for synkgruppen."
+        },
+        "signal": {
+          "name": "Signal",
+          "description": "maaling = chirp-rekke for mikrofonmåling, klikk = klikkespor for lytting, ingen = uten signal (behold egen musikk)."
+        },
+        "volume": {
+          "name": "Testvolum",
+          "description": "Volum (0-100) for alle medlemmer under økten."
+        }
+      }
+    },
+    "solo": {
+      "name": "Solo medlem",
+      "description": "Demper alle medlemmer unntatt ett. La player_id stå tom for å slå på alle.",
+      "fields": {
+        "group_id": {
+          "name": "Synkgruppe",
+          "description": "Synkgruppen for økten som kjører."
+        },
+        "player_id": {
+          "name": "Spiller",
+          "description": "Music Assistant-spiller-ID for medlemmet som skal høres alene."
+        }
+      }
+    },
+    "set_volume": {
+      "name": "Sett testvolum",
+      "description": "Endrer testvolumet for økten som kjører.",
+      "fields": {
+        "group_id": {
+          "name": "Synkgruppe",
+          "description": "Synkgruppen for økten som kjører."
+        },
+        "volume": {
+          "name": "Volum",
+          "description": "Volum 0-100."
+        }
+      }
+    },
+    "stop_session": {
+      "name": "Avslutt kalibrering",
+      "description": "Stopper testsignalet og gjenoppretter volum, demping og kø for alle medlemmer.",
+      "fields": {
+        "group_id": {
+          "name": "Synkgruppe",
+          "description": "Valgfri, må samsvare med økten som kjører."
+        }
+      }
+    },
+    "refresh": {
+      "name": "Oppdater",
+      "description": "Leser grupper, spillere og forsinkelser fra Music Assistant på nytt."
+    }
+  }
+}

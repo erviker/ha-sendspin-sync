@@ -1,0 +1,159 @@
+"""Minimal async client for the Music Assistant HTTP JSON-RPC API.
+
+MA (2.10.x) accepts ``POST /api`` with ``{"command", "args", "message_id"}``
+and a ``Authorization: Bearer <token>`` header. A successful call returns
+the bare JSON result; errors come back as plain text with a 4xx/5xx status.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+from typing import Any
+
+import aiohttp
+
+DELAY_KEY = "sendspin_static_delay"
+DELAY_MIN_MS = 0
+DELAY_MAX_MS = 5000
+
+
+class MaError(Exception):
+    """Base error for Music Assistant calls."""
+
+
+class MaAuthError(MaError):
+    """MA rejected the token (401/403)."""
+
+
+class MaConnectionError(MaError):
+    """MA could not be reached."""
+
+
+class MaCommandError(MaError):
+    """MA returned an error for the command."""
+
+    def __init__(self, command: str, status: int, text: str) -> None:
+        super().__init__(f"{command}: HTTP {status}: {text[:200]}")
+        self.command = command
+        self.status = status
+
+
+def clamp_delay(value: float) -> int:
+    """Round and clamp a delay to the range MA accepts."""
+    return max(DELAY_MIN_MS, min(DELAY_MAX_MS, int(round(value))))
+
+
+class MaClient:
+    """Thin wrapper around MA's ``/api`` endpoint."""
+
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+        token: str,
+        timeout: float = 15.0,
+    ) -> None:
+        self._session = session
+        self._url = url.rstrip("/") + "/api"
+        self._token = token
+        self._timeout = aiohttp.ClientTimeout(total=timeout)
+        self._ids = itertools.count(1)
+
+    def __repr__(self) -> str:  # never leak the token
+        return f"MaClient(url={self._url!r})"
+
+    async def command(self, command: str, **args: Any) -> Any:
+        payload = {"command": command, "args": args, "message_id": f"sss-{next(self._ids)}"}
+        headers = {"Authorization": f"Bearer {self._token}"}
+        try:
+            async with self._session.post(
+                self._url, json=payload, headers=headers, timeout=self._timeout
+            ) as resp:
+                text = await resp.text()
+                if resp.status in (401, 403):
+                    raise MaAuthError(f"{command}: HTTP {resp.status}")
+                if resp.status >= 400:
+                    raise MaCommandError(command, resp.status, text)
+                if not text:
+                    return None
+                try:
+                    return await resp.json(content_type=None)
+                except ValueError as err:
+                    raise MaCommandError(command, resp.status, "invalid JSON") from err
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            raise MaConnectionError(f"{command}: {err!r}") from err
+
+    # players -----------------------------------------------------------------
+
+    async def players(self) -> list[dict[str, Any]]:
+        result = await self.command("players/all")
+        return list(result or [])
+
+    async def volume_set(self, player_id: str, volume_level: int) -> None:
+        await self.command(
+            "players/cmd/volume_set", player_id=player_id, volume_level=int(volume_level)
+        )
+
+    async def volume_mute(self, player_id: str, muted: bool) -> None:
+        await self.command("players/cmd/volume_mute", player_id=player_id, muted=bool(muted))
+
+    # config --------------------------------------------------------------------
+
+    async def get_delay(self, target_id: str) -> tuple[bool, int | None]:
+        """Return (supported, value) of the Sendspin static delay.
+
+        The config entry only exists while the Sendspin client is connected
+        and announces delay support, so a missing entry means unsupported or
+        offline right now.
+        """
+        entries = await self.command("config/players/get_entries", player_id=target_id)
+        for entry in entries or []:
+            if entry.get("key") == DELAY_KEY:
+                value = entry.get("value")
+                if value is None:
+                    value = entry.get("default_value")
+                return True, int(value) if value is not None else 0
+        return False, None
+
+    async def set_delay(self, target_id: str, delay_ms: float) -> int:
+        value = clamp_delay(delay_ms)
+        await self.command(
+            "config/players/save", player_id=target_id, values={DELAY_KEY: value}
+        )
+        return value
+
+    # queues --------------------------------------------------------------------
+
+    async def queue_get(self, queue_id: str) -> dict[str, Any] | None:
+        return await self.command("player_queues/get", queue_id=queue_id)
+
+    async def queue_items(self, queue_id: str, limit: int = 500) -> list[dict[str, Any]]:
+        result = await self.command("player_queues/items", queue_id=queue_id, limit=limit)
+        return list(result or [])
+
+    async def active_queue(self, player_id: str) -> dict[str, Any] | None:
+        return await self.command("player_queues/get_active_queue", player_id=player_id)
+
+    async def play_media(self, queue_id: str, media: Any, option: str) -> None:
+        await self.command("player_queues/play_media", queue_id=queue_id, media=media, option=option)
+
+    async def play_index(self, queue_id: str, index: int | str, seek_position: int = 0) -> None:
+        await self.command(
+            "player_queues/play_index",
+            queue_id=queue_id,
+            index=index,
+            seek_position=int(seek_position),
+        )
+
+    async def queue_stop(self, queue_id: str) -> None:
+        await self.command("player_queues/stop", queue_id=queue_id)
+
+    async def queue_resume(self, queue_id: str) -> None:
+        await self.command("player_queues/resume", queue_id=queue_id)
+
+    async def queue_clear(self, queue_id: str) -> None:
+        await self.command("player_queues/clear", queue_id=queue_id)
+
+    async def delete_item(self, queue_id: str, item_id: str) -> None:
+        await self.command("player_queues/delete_item", queue_id=queue_id, item_id_or_index=item_id)

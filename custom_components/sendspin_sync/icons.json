@@ -1,0 +1,16 @@
+{
+  "entity": {
+    "number": {
+      "static_delay": {
+        "default": "mdi:timer-sync-outline"
+      }
+    }
+  },
+  "services": {
+    "start_session": { "service": "mdi:waveform" },
+    "solo": { "service": "mdi:account-music" },
+    "set_volume": { "service": "mdi:volume-medium" },
+    "stop_session": { "service": "mdi:restore" },
+    "refresh": { "service": "mdi:refresh" }
+  }
+}
