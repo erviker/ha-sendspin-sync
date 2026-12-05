@@ -3,39 +3,63 @@
     "step": {
       "user": {
         "title": "Connect to Music Assistant",
-        "description": "Enter the Music Assistant server URL and a long-lived access token. Create the token in the Music Assistant web UI from your user profile (long-lived access tokens). The user must be an administrator to change player settings. Tokens expire after one year; you will then be asked for a new one.",
+        "description": "Address Home Assistant uses to reach the Music Assistant server.",
         "data": {
-          "url": "Music Assistant URL",
+          "url": "Music Assistant URL"
+        },
+        "data_description": {
+          "url": "Pre-filled from the Music Assistant integration when present, e.g. http://localhost:8095. It does not need to work in your browser."
+        }
+      },
+      "method": {
+        "title": "Sign in",
+        "description": "Sendspin Sync needs a Music Assistant administrator token.",
+        "menu_options": {
+          "login": "Log in with Music Assistant (recommended)",
+          "manual": "Enter a token manually"
+        }
+      },
+      "login": {
+        "title": "Log in with Music Assistant",
+        "description": "Your browser opens the Music Assistant login page (server {version}). Log in with your Music Assistant user or with Home Assistant. Afterwards Music Assistant sends you back to Home Assistant and a long-lived token is created automatically (valid for one year).\n\nBoth addresses must work in **this browser**. If the Home Assistant address is not a local address, Music Assistant only allows the Home Assistant login and asks you to confirm the redirect; the username/password login then fails with \"Invalid return_url\".",
+        "data": {
+          "ma_browser_url": "Music Assistant address in the browser",
+          "ha_url": "Home Assistant address in the browser"
+        },
+        "data_description": {
+          "ma_browser_url": "Defaults to the address Music Assistant reports for itself.",
+          "ha_url": "Music Assistant redirects here after the login. A local address (private IP) works with every login method."
+        }
+      },
+      "authorize": {
+        "title": "Waiting for the Music Assistant login",
+        "description": "Finish the login in the window that opened. This dialog continues automatically."
+      },
+      "manual": {
+        "title": "Enter a token",
+        "description": "Create a long-lived access token in the Music Assistant web UI from your user profile. The user must be an administrator.",
+        "data": {
           "token": "Token"
         },
         "data_description": {
-          "url": "Pre-filled from the Music Assistant integration when present, e.g. http://localhost:8095.",
           "token": "Stored only in this Home Assistant config entry."
         }
       },
       "reauth_confirm": {
-        "title": "Music Assistant token rejected",
-        "description": "Enter a new Music Assistant token.",
-        "data": {
-          "token": "Token"
-        }
-      },
-      "reconfigure": {
-        "title": "Reconfigure Music Assistant connection",
-        "data": {
-          "url": "Music Assistant URL",
-          "token": "Token"
-        }
+        "title": "Music Assistant login expired",
+        "description": "Music Assistant rejected the token (tokens expire after one year). Log in again."
       }
     },
     "error": {
       "invalid_auth": "Music Assistant rejected the token.",
       "cannot_connect": "Could not reach Music Assistant at that URL.",
+      "login_failed": "The Music Assistant login did not complete. Try again.",
+      "not_admin": "The Music Assistant user must be an administrator to change player settings.",
       "unknown": "Unexpected response from Music Assistant (see the log)."
     },
     "abort": {
       "single_instance_allowed": "Already configured.",
-      "reauth_successful": "Token updated.",
+      "reauth_successful": "Logged in again.",
       "reconfigure_successful": "Connection updated."
     }
   },

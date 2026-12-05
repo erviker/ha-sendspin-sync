@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import itertools
+import json
 from typing import Any
 
 from aiohttp import web
 
-TOKEN = "test-token"
+
+def make_token(jti: str, role: str = "admin", long_lived: bool = True, name: str = "test") -> str:
+    """Unsigned JWT-shaped token carrying the claims MA puts in its tokens."""
+    claims = {"jti": jti, "role": role, "is_long_lived": long_lived, "token_name": name, "sub": "u1"}
+    body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    return f"eyJhbGciOiJIUzI1NiJ9.{body}.sig"
+
+
+TOKEN = make_token("t-admin", name="manual")
 
 
 def default_players() -> list[dict[str, Any]]:
@@ -91,6 +101,15 @@ class FakeMa:
         self.auth_headers: list[str | None] = []
         self.fail: dict[str, int] = {}
         self.ignore_delete = False
+        # token -> claims; MA stores tokens per user and checks every call
+        self.tokens: dict[str, dict[str, Any]] = {
+            TOKEN: {"jti": "t-admin", "role": "admin", "is_long_lived": True, "name": "manual"}
+        }
+        self.info = {
+            "server_version": "2.10.15",
+            "base_url": "http://192.0.2.10:8095",
+            "external_url": None,
+        }
         self._ids = itertools.count(1)
 
     def player(self, pid: str) -> dict[str, Any]:
@@ -128,8 +147,30 @@ class FakeMa:
 
     # --- dispatch ---------------------------------------------------------
 
-    def handle(self, command: str, a: dict[str, Any]) -> Any:
+    def add_token(self, role: str = "admin", long_lived: bool = False, name: str = "login") -> str:
+        jti = f"t{next(self._ids)}"
+        token = make_token(jti, role, long_lived, name)
+        self.tokens[token] = {"jti": jti, "role": role, "is_long_lived": long_lived, "name": name}
+        return token
+
+    def handle(self, command: str, a: dict[str, Any], token: str = TOKEN) -> Any:
         self.calls.append((command, a))
+        me = self.tokens[token]
+        if command == "auth/me":
+            return {"user_id": "u1", "username": "tester", "role": me["role"]}
+        if command == "auth/token/create":
+            return self.add_token(me["role"], True, a["name"])
+        if command == "auth/tokens":
+            return [
+                {"token_id": c["jti"], "name": c["name"], "is_long_lived": c["is_long_lived"]}
+                for c in self.tokens.values()
+            ]
+        if command == "auth/token/revoke":
+            for t, c in list(self.tokens.items()):
+                if c["jti"] == a["token_id"]:
+                    del self.tokens[t]
+                    return None
+            raise ValueError("Token not found")
         if command == "players/all":
             return copy.deepcopy(self.players)
         if command == "config/players/get_entries":
@@ -200,21 +241,27 @@ class FakeMa:
 
     def app(self) -> web.Application:
         async def api(request: web.Request) -> web.Response:
-            self.auth_headers.append(request.headers.get("Authorization"))
-            if request.headers.get("Authorization") != f"Bearer {TOKEN}":
+            header = request.headers.get("Authorization") or ""
+            self.auth_headers.append(header)
+            token = header.removeprefix("Bearer ")
+            if token not in self.tokens:
                 return web.Response(status=401, text="Authentication required")
             body = await request.json()
             command = body["command"]
             if command in self.fail:
                 return web.Response(status=self.fail[command], text="boom")
             try:
-                result = self.handle(command, body.get("args") or {})
+                result = self.handle(command, body.get("args") or {}, token)
             except LookupError:
                 return web.Response(status=400, text=f"Invalid Command: {command}")
             except Exception:  # MA hides details behind a bare 500
                 return web.Response(status=500, text="Internal server error")
             return web.json_response(result)
 
+        async def info(request: web.Request) -> web.Response:
+            return web.json_response(self.info)
+
         app = web.Application()
         app.router.add_post("/api", api)
+        app.router.add_get("/info", info)
         return app

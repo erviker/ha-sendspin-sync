@@ -29,8 +29,8 @@ All volumes, mute states and the group queue are saved before a session and rest
   Music Assistant versions whose Sendspin provider offers `sendspin_static_delay`,
   and only for Sendspin clients that announce output-delay support. On older
   servers or clients the entity stays *unavailable* and the card says why.
-- A long-lived Music Assistant token for an **administrator** user (changing a
-  player setting needs admin rights).
+- A Music Assistant **administrator** user (changing a player setting needs admin
+  rights). The setup logs in and creates the token for you.
 - For the microphone measurement: Home Assistant opened over **HTTPS** (or the
   Home Assistant companion app). Browsers only allow the microphone in a secure context.
 - Music Assistant must be able to download the test signal from Home Assistant
@@ -51,13 +51,48 @@ Copy `custom_components/sendspin_sync` into your Home Assistant
 
 ## Configuration
 
-1. In Music Assistant, open your user profile and create a long-lived access token.
-2. In Home Assistant: *Settings > Devices & services > Add integration > Sendspin Sync*.
-3. Enter the Music Assistant URL (pre-filled from the Music Assistant integration when
-   present, otherwise `http://localhost:8095`) and paste the token. It is validated
-   against the Music Assistant API and stored only in the Home Assistant config entry.
+*Settings > Devices & services > Add integration > Sendspin Sync*
 
-Tokens expire after one year. Home Assistant then asks for a new one (reauthentication).
+1. **Music Assistant URL**: the address Home Assistant uses to reach the server
+   (pre-filled from the Music Assistant integration when present, otherwise
+   `http://localhost:8095`). It only has to work from Home Assistant.
+2. Choose **Log in with Music Assistant** (recommended) or **Enter a token manually**.
+
+### Log in with Music Assistant
+
+1. Confirm two addresses that must work in **your browser**:
+   - *Music Assistant address*: defaults to the address Music Assistant reports for itself (`/info`).
+   - *Home Assistant address*: where Music Assistant sends you back after the login.
+     Defaults to Home Assistant's local address.
+2. A window opens with the Music Assistant login page. Log in with a Music Assistant
+   user, or with the *Home Assistant* button if your Music Assistant users come from
+   Home Assistant.
+3. Music Assistant redirects back to `/api/sendspin_sync/auth/callback`, the dialog in
+   Home Assistant continues by itself and the window closes.
+4. The integration exchanges the short-lived login session for a long-lived token named
+   *Home Assistant - Sendspin Sync* (valid one year), revokes the login session and any
+   older token with that name, and stores the token only in the config entry.
+
+The user must be a Music Assistant **administrator**.
+
+Music Assistant only sends the login result to addresses it trusts: private IP
+addresses, `localhost`, `homeassistant.local`, and its own base or external URL.
+For any other Home Assistant address (for example a public HTTPS name):
+
+- the *Home Assistant* login shows a consent page before redirecting;
+- the username/password login refuses with "Invalid return_url".
+
+Use a local Home Assistant address in step 1, or set Music Assistant's external URL, in
+that case. In the companion app the login page opens in a browser window; the same
+address rules apply.
+
+When the token expires or is revoked, Home Assistant starts a reauthentication that
+offers the same login.
+
+### Manual token
+
+Create a long-lived access token in the Music Assistant web UI from your user profile
+and paste it. It is validated against the Music Assistant API.
 
 ### Options
 
@@ -134,8 +169,10 @@ Only one session runs at a time. An idle session is restored automatically after
 
 ```sh
 pip install -r requirements_test.txt
-python -m pytest            # MA client, session save/restore, models, signals (MA is mocked)
+python -m pytest            # MA client, login/token exchange, session save/restore, models, signals (MA is mocked)
 node --test tests/js/sync-math.test.mjs   # delay math and end-to-end correlation
+python tests/ha_harness/harness.py        # inside a Home Assistant environment: config flows
+                                          # (login, callback, reauth, manual), entities, services, views
 ```
 
 ## License
