@@ -1,11 +1,11 @@
 """Deterministic test signals served as 16-bit mono WAV.
 
-``maaling``: a train of short wideband chirps (400-3800 Hz, up or down) with
+``chirp``: a train of short wideband chirps (400-3800 Hz, up or down) with
 pseudo-random gaps. Every 2-3 s window is wideband (sharp correlation peak,
 sub-ms resolution) and its gap pattern occurs only once in the file, so
 cross-correlation has no modulo ambiguity.
 
-``klikk``: an evenly spaced click track (accent every 4th) for listening by
+``clicks``: an evenly spaced click track (accent every 4th) for listening by
 ear in manual mode. Not meant for measurement.
 """
 
@@ -22,7 +22,7 @@ MEASURE_SECONDS = 60
 CLICK_SECONDS = 120
 MEASURE_SEED = 20261205
 
-SIGNALS = ("maaling", "klikk")
+SIGNALS = ("chirp", "clicks")
 
 
 def _to_wav(samples: list[float], sample_rate: int = SAMPLE_RATE) -> bytes:
@@ -85,8 +85,8 @@ def click_samples(seconds: int = CLICK_SECONDS) -> list[float]:
 
 
 def render(name: str) -> bytes:
-    if name == "maaling":
+    if name == "chirp":
         return _to_wav(measurement_samples())
-    if name == "klikk":
+    if name == "clicks":
         return _to_wav(click_samples())
     raise KeyError(name)

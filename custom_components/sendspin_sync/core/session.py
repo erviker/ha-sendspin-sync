@@ -7,6 +7,8 @@ Restore limits (MA 2.10 queue semantics):
   queue with ``add`` in that case (position within the track is lost).
 - A queue that was *paused* comes back stopped on the same item.
 - Members that were playing from another queue get that queue resumed.
+- The signal is played with repeat "one" so the group never falls through to
+  the next queue item at test volume; the previous repeat mode is restored.
 """
 
 from __future__ import annotations
@@ -39,6 +41,7 @@ class QueueSnapshot:
     elapsed: float
     item_ids: list[str]
     uris: list[str]
+    repeat_mode: str | None = None
 
 
 @dataclass
@@ -158,6 +161,10 @@ class SessionManager:
                     await self._client.play_media(
                         group_id, self.signal_url(signal, session.marker), "play"
                     )
+                    try:
+                        await self._client.queue_repeat(group_id, "one")
+                    except MaCommandError as err:
+                        _LOGGER.warning("Could not loop the test signal: %s", err)
             except MaError:
                 _LOGGER.exception("Starting calibration failed, restoring")
                 await self._restore(session)
@@ -179,6 +186,7 @@ class SessionManager:
             elapsed=float(queue.get("elapsed_time") or 0),
             item_ids=[i for i in (_item_id(x) for x in items) if i],
             uris=[u for u in (_item_uri(x) for x in items) if u],
+            repeat_mode=queue.get("repeat_mode"),
         )
 
     async def _other_queues(
@@ -324,9 +332,12 @@ class SessionManager:
         ids_now = {_item_id(i) for i in items}
         originals_present = bool(snap.item_ids) and all(i in ids_now for i in snap.item_ids)
 
+        if snap.repeat_mode:
+            await attempt("repeat mode", self._client.queue_repeat(gid, snap.repeat_mode))
+
         if originals_present:
             for item in items:
-                if _is_signal_item(item) and _item_id(item):
+                if _item_id(item) not in snap.item_ids and _item_id(item):
                     await attempt("remove test signal", self._client.delete_item(gid, _item_id(item)))
             if snap.state == "playing" and snap.current_item_id:
                 await attempt(
@@ -344,8 +355,12 @@ class SessionManager:
             after = await self._client.queue_items(gid)
         except MaError:
             return
-        if any(_is_signal_item(i) for i in after):
-            warnings.append("The test signal is still in the group queue")
+        if originals_present:
+            leftover = [i for i in after if _item_id(i) not in snap.item_ids]
+        else:
+            leftover = after if len(after) != len(snap.uris) else []
+        if leftover or any(_is_signal_item(i) for i in after):
+            warnings.append("The group queue differs from before (test signal may still be in it)")
 
     # watchdog ----------------------------------------------------------------
 

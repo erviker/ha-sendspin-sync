@@ -72,7 +72,7 @@
         },
         "signal": {
           "name": "Signal",
-          "description": "maaling = chirp-rekke for mikrofonmåling, klikk = klikkespor for lytting, ingen = uten signal (behold egen musikk)."
+          "description": "chirp = chirp-rekke for mikrofonmåling, clicks = klikkespor for lytting, none = uten signal (behold egen musikk)."
         },
         "volume": {
           "name": "Testvolum",

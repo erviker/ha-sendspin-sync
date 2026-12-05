@@ -6,7 +6,8 @@ import {
   parseWav,
   planSequence,
   prepareReference,
-  proposeDelays
+  proposeDelays,
+  selectArrivals
 } from './sync-math.js?v=0.1.0'
 
 const STRINGS = {
@@ -18,7 +19,7 @@ const STRINGS = {
     group: 'Sync group',
     shared: (name, groups) => `${name} is also in ${groups}. It has one delay for all groups, so a change here affects those groups too.`,
     manual: 'Manual adjustment',
-    manual_help: 'Changes apply immediately. Use Solo to hear one player at a time.',
+    manual_help: 'Changes apply immediately. A higher value makes the player play earlier (it compensates for its output latency). Use Solo to hear one player at a time.',
     delay: 'Delay',
     status_unsupported: 'This player does not support a sync delay (older Sendspin client or Music Assistant version).',
     status_offline: 'Player is offline. The delay can be changed when it is connected.',
@@ -26,9 +27,9 @@ const STRINGS = {
     session: 'Listening session',
     session_help: 'Saves volume, mute and queue for every member, then restores them when you stop.',
     signal: 'Signal',
-    sig_klikk: 'Click track',
-    sig_maaling: 'Chirp signal',
-    sig_ingen: 'None (keep my music)',
+    sig_clicks: 'Click track',
+    sig_chirp: 'Chirp signal',
+    sig_none: 'None (keep my music)',
     volume: 'Test volume',
     start: 'Start',
     stop: 'Stop and restore',
@@ -46,8 +47,9 @@ const STRINGS = {
     step_solo: (name, i, n) => `Recording ${name} (${i}/${n})…`,
     step_restore: 'Restoring players…',
     step_analyse: 'Analysing…',
-    too_quiet: (name) => `Very little sound recorded for ${name}. Raise the test volume or move closer.`,
-    low_conf: (name) => `Uncertain result for ${name} (echo or noise). Consider measuring again.`,
+    too_quiet: (name) => `A recording of ${name} was too quiet and was ignored. Raise the test volume or move closer.`,
+    low_conf: (name) => `A recording of ${name} was uncertain (echo or noise) and was ignored.`,
+    not_measured: (name) => `${name} could not be measured. Measure again.`,
     drift: (name, ms) => `${name} moved ${ms} ms between its two recordings. The stream may have restarted; measure again if results look wrong.`,
     results: 'Result',
     col_player: 'Player',
@@ -57,7 +59,7 @@ const STRINGS = {
     spread: (ms) => `Difference between first and last player now: ${ms} ms`,
     apply: 'Apply proposal',
     applied: 'Delays saved.',
-    cannot_adjust: (name) => `${name} cannot be delayed, so the others cannot be fully aligned to it.`,
+    cannot_adjust: (name) => `${name} is late but has no adjustable delay, so it cannot be aligned.`,
     error: 'Error',
     restore_warn: 'Restore finished with warnings:'
   },
@@ -69,7 +71,7 @@ const STRINGS = {
     group: 'Synkgruppe',
     shared: (name, groups) => `${name} er også med i ${groups}. Den har én forsinkelse for alle grupper, så en endring her påvirker også disse.`,
     manual: 'Manuell justering',
-    manual_help: 'Endringer gjelder med en gang. Bruk Solo for å høre én spiller om gangen.',
+    manual_help: 'Endringer gjelder med en gang. Høyere verdi gjør at spilleren spiller tidligere (kompenserer for forsinkelsen i utgangen). Bruk Solo for å høre én spiller om gangen.',
     delay: 'Forsinkelse',
     status_unsupported: 'Denne spilleren støtter ikke synkforsinkelse (eldre Sendspin-klient eller Music Assistant-versjon).',
     status_offline: 'Spilleren er frakoblet. Forsinkelsen kan endres når den er tilkoblet.',
@@ -77,9 +79,9 @@ const STRINGS = {
     session: 'Lytteøkt',
     session_help: 'Lagrer volum, demping og kø for alle medlemmer og gjenoppretter dem når du avslutter.',
     signal: 'Signal',
-    sig_klikk: 'Klikkespor',
-    sig_maaling: 'Chirp-signal',
-    sig_ingen: 'Ingen (behold musikken min)',
+    sig_clicks: 'Klikkespor',
+    sig_chirp: 'Chirp-signal',
+    sig_none: 'Ingen (behold musikken min)',
     volume: 'Testvolum',
     start: 'Start',
     stop: 'Avslutt og gjenopprett',
@@ -97,8 +99,9 @@ const STRINGS = {
     step_solo: (name, i, n) => `Tar opp ${name} (${i}/${n})…`,
     step_restore: 'Gjenoppretter spillere…',
     step_analyse: 'Analyserer…',
-    too_quiet: (name) => `Svært lite lyd tatt opp for ${name}. Skru opp testvolumet eller gå nærmere.`,
-    low_conf: (name) => `Usikkert resultat for ${name} (ekko eller støy). Vurder å måle på nytt.`,
+    too_quiet: (name) => `Et opptak av ${name} var for svakt og ble forkastet. Skru opp testvolumet eller gå nærmere.`,
+    low_conf: (name) => `Et opptak av ${name} var usikkert (ekko eller støy) og ble forkastet.`,
+    not_measured: (name) => `${name} kunne ikke måles. Mål på nytt.`,
     drift: (name, ms) => `${name} flyttet seg ${ms} ms mellom de to opptakene. Strømmen kan ha startet på nytt; mål igjen hvis resultatet virker feil.`,
     results: 'Resultat',
     col_player: 'Spiller',
@@ -108,7 +111,7 @@ const STRINGS = {
     spread: (ms) => `Forskjell mellom første og siste spiller nå: ${ms} ms`,
     apply: 'Bruk forslag',
     applied: 'Forsinkelsene er lagret.',
-    cannot_adjust: (name) => `${name} kan ikke forsinkes, så de andre kan ikke justeres helt inn mot den.`,
+    cannot_adjust: (name) => `${name} kommer for sent, men har ingen justerbar forsinkelse, så den kan ikke justeres inn.`,
     error: 'Feil',
     restore_warn: 'Gjenopprettingen ga advarsler:'
   }
@@ -130,7 +133,7 @@ class SendspinSyncCard extends HTMLElement {
     this.attachShadow({ mode: 'open' })
     this._data = null
     this._group = null
-    this._signal = 'klikk'
+    this._signal = 'clicks'
     this._volume = 30
     this._pending = {}
     this._timers = {}
@@ -269,7 +272,9 @@ class SendspinSyncCard extends HTMLElement {
       log(this.t('step_ref'))
       const resp = await fetch(this._data.signal_url, { cache: 'force-cache' })
       if (!resp.ok) throw new Error(`signal HTTP ${resp.status}`)
-      const reference = prepareReference(parseWav(await resp.arrayBuffer()))
+      const wav = parseWav(await resp.arrayBuffer())
+      const periodMs = (wav.samples.length / wav.sampleRate) * 1000
+      const reference = prepareReference(wav)
 
       log(this.t('step_mic'))
       stream = await navigator.mediaDevices.getUserMedia({
@@ -300,7 +305,7 @@ class SendspinSyncCard extends HTMLElement {
       const plan = planSequence(members.map((m) => m.player_id))
       await this._hass.callService('sendspin_sync', 'start_session', {
         group_id: group.group_id,
-        signal: 'maaling',
+        signal: 'chirp',
         volume: this._volume
       })
       sessionStarted = true
@@ -340,19 +345,22 @@ class SendspinSyncCard extends HTMLElement {
         off += c.length
       }
       const correlator = new Correlator(reference, WORK_RATE, Math.ceil((WINDOW_MS / 1000) * WORK_RATE) + 64)
-      const arrivals = {}
+      const measured = []
       for (const w of windows) {
-        const m = members.find((x) => x.player_id === w.id)
         const seg = rec.subarray(w.start, w.start + w.length)
         let energy = 0
         for (let i = 0; i < seg.length; i++) energy += seg[i] * seg[i]
         const rms = Math.sqrt(energy / Math.max(1, seg.length))
-        if (rms < QUIET_RMS) warnings.push(this.t('too_quiet', m.name))
         const res = measureWindow(correlator, rec, rate, w.start, w.length)
-        if (res.confidence < MIN_CONFIDENCE) warnings.push(this.t('low_conf', m.name))
-        ;(arrivals[w.id] ||= []).push(res.arrivalMs)
+        measured.push({ id: w.id, arrivalMs: res.arrivalMs, confidence: res.confidence, rms })
         await sleep(0)
       }
+      const { arrivals, rejected } = selectArrivals(measured, { minConfidence: MIN_CONFIDENCE, minRms: QUIET_RMS, periodMs })
+      for (const r of rejected) {
+        const m = members.find((x) => x.player_id === r.id)
+        warnings.push(this.t(r.reason === 'too_quiet' ? 'too_quiet' : 'low_conf', m.name))
+      }
+      for (const m of members) if (!arrivals[m.player_id]) warnings.push(this.t('not_measured', m.name))
       const proposal = proposeDelays(
         members.map((m) => ({ id: m.player_id, arrivalsMs: arrivals[m.player_id] || [], currentDelayMs: this._delayOf(m) }))
       )
@@ -445,7 +453,7 @@ class SendspinSyncCard extends HTMLElement {
         : `<div class="row">
              <label>${esc(this.t('signal'))}
                <select data-act="signal">
-                 ${['klikk', 'maaling', 'ingen'].map((s) => `<option value="${s}" ${s === this._signal ? 'selected' : ''}>${esc(this.t('sig_' + s))}</option>`).join('')}
+                 ${['clicks', 'chirp', 'none'].map((s) => `<option value="${s}" ${s === this._signal ? 'selected' : ''}>${esc(this.t('sig_' + s))}</option>`).join('')}
                </select></label>
              <label>${esc(this.t('volume'))} <input type="range" min="0" max="100" value="${this._volume}" data-act="volume-pre"></label>
              <button data-act="start" class="primary" ${this._busy ? 'disabled' : ''}>${esc(this.t('start'))}</button>
@@ -498,7 +506,7 @@ class SendspinSyncCard extends HTMLElement {
       <p>${esc(this.t('spread', r.proposal.spreadBeforeMs.toFixed(1)))}</p>
       <table><tr><th>${esc(this.t('col_player'))}</th><th>${esc(this.t('col_offset'))}</th><th>${esc(this.t('col_now'))}</th><th>${esc(this.t('col_new'))}</th></tr>${rows}</table>
       ${r.warnings.map((w) => `<p class="warn">${esc(w)}</p>`).join('')}
-      <button data-act="apply" class="primary">${esc(this.t('apply'))}</button>`
+      ${r.proposal.rows.length >= 2 ? `<button data-act="apply" class="primary">${esc(this.t('apply'))}</button>` : ''}`
   }
 
   _bind() {

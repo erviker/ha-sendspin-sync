@@ -10,13 +10,13 @@ def _read(data: bytes):
 
 
 def test_measurement_signal_format_and_determinism():
-    data = signals.render("maaling")
-    assert data == signals.render("maaling")
+    data = signals.render("chirp")
+    assert data == signals.render("chirp")
     assert _read(data) == (16000, 1, 2, 60 * 16000)
 
 
 def test_click_signal_format():
-    assert _read(signals.render("klikk")) == (16000, 1, 2, 120 * 16000)
+    assert _read(signals.render("clicks")) == (16000, 1, 2, 120 * 16000)
 
 
 def test_measurement_gaps_are_not_periodic():

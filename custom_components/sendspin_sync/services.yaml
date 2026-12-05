@@ -6,13 +6,13 @@ start_session:
       selector:
         text:
     signal:
-      default: maaling
+      default: chirp
       selector:
         select:
           options:
-            - maaling
-            - klikk
-            - ingen
+            - chirp
+            - clicks
+            - none
     volume:
       selector:
         number:

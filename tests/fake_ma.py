@@ -90,6 +90,7 @@ class FakeMa:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.auth_headers: list[str | None] = []
         self.fail: dict[str, int] = {}
+        self.ignore_delete = False
         self._ids = itertools.count(1)
 
     def player(self, pid: str) -> dict[str, Any]:
@@ -121,6 +122,7 @@ class FakeMa:
             "current_item": copy.deepcopy(q["items"][cur]) if cur is not None and cur < len(q["items"]) else None,
             "elapsed_time": q["elapsed_time"],
             "ended": q["ended"],
+            "repeat_mode": q.get("repeat_mode", "off"),
             "items": len(q["items"]),
         }
 
@@ -174,7 +176,12 @@ class FakeMa:
         if command == "player_queues/stop":
             self.queues[a["queue_id"]]["state"] = "idle"
             return None
+        if command == "player_queues/repeat":
+            self.queues[a["queue_id"]]["repeat_mode"] = a["repeat_mode"]
+            return None
         if command == "player_queues/delete_item":
+            if self.ignore_delete:
+                return None
             q = self.queues[a["queue_id"]]
             q["items"] = [i for i in q["items"] if i["queue_item_id"] != a["item_id_or_index"]]
             return None

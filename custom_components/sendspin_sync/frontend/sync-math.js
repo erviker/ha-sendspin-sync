@@ -205,10 +205,44 @@ const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length
 export const MAX_DELAY_MS = 5000
 
 /**
+ * The test signal loops (repeat one), so a window can land in a later pass.
+ * Bring every arrival to within half a period of the reference arrival.
+ */
+export function unwrapArrival(arrivalMs, referenceMs, periodMs) {
+  if (!periodMs) return arrivalMs
+  return arrivalMs - Math.round((arrivalMs - referenceMs) / periodMs) * periodMs
+}
+
+/**
+ * Keep only trustworthy windows.
+ * @param windows [{id, arrivalMs, confidence, rms}]
+ * @returns {{arrivals: Object<string, number[]>, rejected: Array}}
+ */
+export function selectArrivals(windows, { minConfidence = 1.5, minRms = 0.002, periodMs = 0 } = {}) {
+  const arrivals = {}
+  const rejected = []
+  let reference = null
+  for (const w of windows) {
+    if (!(w.confidence >= minConfidence) || !(w.rms >= minRms)) {
+      rejected.push({ ...w, reason: w.rms >= minRms ? 'low_confidence' : 'too_quiet' })
+      continue
+    }
+    if (reference === null) reference = w.arrivalMs
+    ;(arrivals[w.id] ||= []).push(unwrapArrival(w.arrivalMs, reference, periodMs))
+  }
+  return { arrivals, rejected }
+}
+
+/**
  * Delay proposal.
- * arrival_i was measured with current_i already applied, so the player's own
- * latency is intrinsic_i = arrival_i - current_i. The latest player gets 0,
- * every other player is delayed by how much earlier it is.
+ *
+ * Sendspin's output delay is latency compensation: the client schedules audio
+ * `delay` ms *earlier* (aiosendspin: play_time = client_time - output_delay),
+ * so a larger value makes the player heard earlier. A player measured at
+ * arrival_i with compensation current_i would be heard at
+ * intrinsic_i = arrival_i + current_i without it. Values cannot be negative,
+ * so the earliest player gets 0 and every later player is advanced by how
+ * much later it is.
  *
  * @param members [{id, arrivalsMs: number[], currentDelayMs}]
  */
@@ -222,16 +256,16 @@ export function proposeDelays(members) {
       id: m.id,
       arrivalMs,
       currentDelayMs: current,
-      intrinsicMs: arrivalMs - current,
+      intrinsicMs: arrivalMs + current,
       repeatSpreadMs: m.arrivalsMs.length > 1 ? Math.max(...m.arrivalsMs) - Math.min(...m.arrivalsMs) : 0
     }
   })
-  const latest = Math.max(...rows.map((r) => r.intrinsicMs))
+  const earliest = Math.min(...rows.map((r) => r.intrinsicMs))
   const firstArrival = Math.min(...rows.map((r) => r.arrivalMs))
   const lastArrival = Math.max(...rows.map((r) => r.arrivalMs))
   for (const r of rows) {
     r.relativeMs = r.arrivalMs - firstArrival
-    r.proposedMs = Math.max(0, Math.min(MAX_DELAY_MS, Math.round(latest - r.intrinsicMs)))
+    r.proposedMs = Math.max(0, Math.min(MAX_DELAY_MS, Math.round(r.intrinsicMs - earliest)))
     r.changeMs = r.proposedMs - r.currentDelayMs
   }
   return { rows, spreadBeforeMs: lastArrival - firstArrival }

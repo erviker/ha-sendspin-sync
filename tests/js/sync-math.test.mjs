@@ -13,7 +13,9 @@ import {
   planSequence,
   prepareReference,
   proposeDelays,
-  resample
+  resample,
+  selectArrivals,
+  unwrapArrival
 } from '../../custom_components/sendspin_sync/frontend/sync-math.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -39,21 +41,22 @@ function rng(seed) {
   }
 }
 
-test('proposeDelays: latest player gets 0, others delayed by the difference', () => {
+test('proposeDelays: earliest player gets 0, later players are advanced', () => {
+  // Output delay is latency compensation: a larger value is heard earlier.
   const { rows } = proposeDelays([
     { id: 'a', arrivalsMs: [100, 102], currentDelayMs: 0 },
     { id: 'b', arrivalsMs: [150], currentDelayMs: 0 }
   ])
   const a = rows.find((r) => r.id === 'a')
   const b = rows.find((r) => r.id === 'b')
-  assert.equal(b.proposedMs, 0)
-  assert.equal(a.proposedMs, 49)
+  assert.equal(a.proposedMs, 0)
+  assert.equal(b.proposedMs, 49)
   assert.equal(a.repeatSpreadMs, 2)
 })
 
-test('proposeDelays: accounts for an existing 200 ms delay', () => {
-  // b already has 200 ms applied and is heard 150 ms after a, so b is
-  // intrinsically 50 ms earlier than a: a becomes 0, b drops to 50.
+test('proposeDelays: accounts for an existing 200 ms compensation', () => {
+  // b already plays 200 ms early and is still heard 150 ms after a,
+  // so without compensation b would be 350 ms late.
   const { rows, spreadBeforeMs } = proposeDelays([
     { id: 'a', arrivalsMs: [100], currentDelayMs: 0 },
     { id: 'b', arrivalsMs: [250], currentDelayMs: 200 }
@@ -61,8 +64,18 @@ test('proposeDelays: accounts for an existing 200 ms delay', () => {
   assert.equal(spreadBeforeMs, 150)
   assert.equal(rows.find((r) => r.id === 'a').proposedMs, 0)
   const b = rows.find((r) => r.id === 'b')
-  assert.equal(b.proposedMs, 50)
-  assert.equal(b.changeMs, -150)
+  assert.equal(b.proposedMs, 350)
+  assert.equal(b.changeMs, 150)
+})
+
+test('proposeDelays: over-compensated player is pulled back, others stay', () => {
+  // b with 200 ms is heard 50 ms *before* a: intrinsic b = 50 + 200 = 250 vs a = 100.
+  const { rows } = proposeDelays([
+    { id: 'a', arrivalsMs: [100], currentDelayMs: 0 },
+    { id: 'b', arrivalsMs: [50], currentDelayMs: 200 }
+  ])
+  assert.equal(rows.find((r) => r.id === 'a').proposedMs, 0)
+  assert.equal(rows.find((r) => r.id === 'b').proposedMs, 150)
 })
 
 test('proposeDelays: already in sync keeps delays, ignores unmeasured, clamps', () => {
@@ -78,7 +91,23 @@ test('proposeDelays: already in sync keeps delays, ignores unmeasured, clamps', 
     { id: 'x', arrivalsMs: [0], currentDelayMs: 0 },
     { id: 'y', arrivalsMs: [9000], currentDelayMs: 0 }
   ])
-  assert.equal(clamped.rows.find((r) => r.id === 'x').proposedMs, 5000)
+  assert.equal(clamped.rows.find((r) => r.id === 'y').proposedMs, 5000)
+})
+
+test('selectArrivals drops quiet and uncertain windows and unwraps loops', () => {
+  const { arrivals, rejected } = selectArrivals(
+    [
+      { id: 'a', arrivalMs: 1000, confidence: 1.1, rms: 0.05 },
+      { id: 'a', arrivalMs: 1700, confidence: 5, rms: 0.05 },
+      { id: 'b', arrivalMs: 1760, confidence: 4, rms: 0.0001 },
+      { id: 'b', arrivalMs: 1762 - 60000, confidence: 4, rms: 0.05 },
+      { id: 'c', arrivalMs: 1690, confidence: 0, rms: 0 }
+    ],
+    { periodMs: 60000 }
+  )
+  assert.deepEqual(arrivals, { a: [1700], b: [1762] })
+  assert.deepEqual(rejected.map((r) => [r.id, r.reason]), [['a', 'low_confidence'], ['b', 'too_quiet'], ['c', 'too_quiet']])
+  assert.equal(unwrapArrival(61700, 1700, 60000), 1700)
 })
 
 test('planSequence is symmetric', () => {
@@ -97,7 +126,7 @@ test('fft round trip', () => {
 })
 
 test('parseWav reads the served measurement signal', () => {
-  const wav = parseWav(renderSignal('maaling'))
+  const wav = parseWav(renderSignal('chirp'))
   assert.equal(wav.sampleRate, 16000)
   assert.equal(wav.samples.length, 60 * 16000)
   const peak = wav.samples.reduce((m, v) => Math.max(m, Math.abs(v)), 0)
@@ -105,7 +134,7 @@ test('parseWav reads the served measurement signal', () => {
 })
 
 test('end to end: recovers per-player offsets from a noisy, echoing recording', () => {
-  const wav = parseWav(renderSignal('maaling'))
+  const wav = parseWav(renderSignal('chirp'))
   const reference = prepareReference(wav)
   const recRate = 48000
   const ref48 = resample(wav.samples, wav.sampleRate, recRate, 7000)
@@ -150,6 +179,16 @@ test('end to end: recovers per-player offsets from a noisy, echoing recording', 
     { id: 'a', arrivalsMs: arrivals.a, currentDelayMs: 0 },
     { id: 'b', arrivalsMs: arrivals.b, currentDelayMs: 0 }
   ])
-  assert.equal(rows.find((r) => r.id === 'b').proposedMs, 0)
-  assert.ok(Math.abs(rows.find((r) => r.id === 'a').proposedMs - 62) <= 1)
+  assert.equal(rows.find((r) => r.id === 'a').proposedMs, 0)
+  assert.ok(Math.abs(rows.find((r) => r.id === 'b').proposedMs - 62) <= 1)
+
+  // A window where nothing was heard must be rejected, not averaged in.
+  const silent = new Float32Array(Math.round(windowSec * recRate))
+  const noise2 = rng(11)
+  for (let i = 0; i < silent.length; i++) silent[i] = 0.002 * noise2()
+  const m = measureWindow(correlator, silent, recRate, 0, silent.length)
+  let energy = 0
+  for (const v of silent) energy += v * v
+  const { arrivals: kept } = selectArrivals([{ id: 'a', ...m, rms: Math.sqrt(energy / silent.length) }])
+  assert.deepEqual(kept, {})
 })

@@ -29,10 +29,10 @@ def volumes(fake):
 async def test_start_plays_signal_into_group_queue_and_sets_test_volume(env):
     fake, mgr = env
     fake.add_queue("syncgroup_one", ["lib://a", "lib://b"], current=0, state="idle")
-    await mgr.start("syncgroup_one", "maaling", 25)
+    await mgr.start("syncgroup_one", "chirp", 25)
     play = [a for c, a in fake.calls if c == "player_queues/play_media"][0]
     assert play["option"] == "play"
-    assert play["media"].startswith(f"{BASE}{SIGNAL_PATH}maaling.wav?s=")
+    assert play["media"].startswith(f"{BASE}{SIGNAL_PATH}chirp.wav?s=")
     assert volumes(fake) == {"up_kitchen": (25, False), "up_office": (25, False)}
     assert [i["name"] for i in fake.queues["syncgroup_one"]["items"]][0:2] == ["lib://a", play["media"]]
 
@@ -40,7 +40,7 @@ async def test_start_plays_signal_into_group_queue_and_sets_test_volume(env):
 async def test_solo_mutes_others_with_volume_fallback(env):
     fake, mgr = env
     fake.no_mute.add("up_office")
-    await mgr.start("syncgroup_one", "maaling", 30)
+    await mgr.start("syncgroup_one", "chirp", 30)
     await mgr.solo("syncgroup_one", "up_kitchen")
     assert fake.player("up_kitchen")["volume_muted"] is False
     assert fake.player("up_office")["volume_level"] == 0
@@ -56,9 +56,10 @@ async def test_solo_mutes_others_with_volume_fallback(env):
 async def test_stop_restores_volume_mute_and_playing_queue(env):
     fake, mgr = env
     items = fake.add_queue("syncgroup_one", ["lib://a", "lib://b"], current=1, state="playing", elapsed=42.7)
+    fake.queues["syncgroup_one"]["repeat_mode"] = "all"
     original_ids = [i["queue_item_id"] for i in items]
     before = volumes(fake)
-    await mgr.start("syncgroup_one", "maaling", 30)
+    await mgr.start("syncgroup_one", "chirp", 30)
     await mgr.solo("syncgroup_one", "up_kitchen")
     report = await mgr.stop()
     assert report["restored"] and report["warnings"] == []
@@ -67,6 +68,8 @@ async def test_stop_restores_volume_mute_and_playing_queue(env):
     assert [i["queue_item_id"] for i in q["items"]] == original_ids
     assert q["state"] == "playing" and q["items"][q["current_index"]]["name"] == "lib://b"
     assert q["elapsed_time"] == 42
+    assert q["repeat_mode"] == "all"
+    assert ("player_queues/repeat", {"queue_id": "syncgroup_one", "repeat_mode": "one"}) in fake.calls
     assert mgr.session is None
     assert (await mgr.stop())["restored"] is False  # idempotent
 
@@ -74,7 +77,7 @@ async def test_stop_restores_volume_mute_and_playing_queue(env):
 async def test_stop_rebuilds_queue_that_ma_cleared(env):
     fake, mgr = env
     fake.add_queue("syncgroup_one", ["lib://a", "lib://b"], current=1, state="idle", ended=True)
-    await mgr.start("syncgroup_one", "maaling", 30)
+    await mgr.start("syncgroup_one", "chirp", 30)
     report = await mgr.stop()
     names = [i["name"] for i in fake.queues["syncgroup_one"]["items"]]
     assert names == ["lib://a", "lib://b"]
@@ -83,7 +86,7 @@ async def test_stop_rebuilds_queue_that_ma_cleared(env):
 
 async def test_empty_queue_is_cleared_after(env):
     fake, mgr = env
-    await mgr.start("syncgroup_one", "klikk", None)
+    await mgr.start("syncgroup_one", "clicks", None)
     await mgr.stop("syncgroup_one")
     assert fake.queues["syncgroup_one"]["items"] == []
 
@@ -121,3 +124,12 @@ async def test_idle_session_auto_restores(env):
     await asyncio.sleep(0.5)
     assert mgr.session is None
     assert volumes(fake) == before
+
+
+async def test_restore_warns_when_test_item_survives(env):
+    fake, mgr = env
+    fake.add_queue("syncgroup_one", ["lib://a"], current=0, state="idle")
+    fake.ignore_delete = True  # MA ignores deletes of buffered items
+    await mgr.start("syncgroup_one", "chirp", 30)
+    report = await mgr.stop()
+    assert any("differs" in w for w in report["warnings"])

@@ -206,7 +206,7 @@ def _state_payload(hass: HomeAssistant, rt: RuntimeData) -> dict[str, Any]:
         "groups": groups,
         "session": session.as_dict() if session else None,
         "last_report": rt.sessions.last_report,
-        "signal_url": f"{SIGNAL_PATH}maaling.wav",
+        "signal_url": f"{SIGNAL_PATH}chirp.wav",
     }
 
 
@@ -243,11 +243,11 @@ def _register_services(hass: HomeAssistant) -> None:
 
     async def start(call: ServiceCall) -> ServiceResponse:
         rt = _runtime(hass)
-        signal = call.data.get("signal", "maaling")
+        signal = call.data.get("signal", "chirp")
         return await run(
             rt.sessions.start(
                 call.data["group_id"],
-                None if signal == "ingen" else signal,
+                None if signal == "none" else signal,
                 call.data.get("volume"),
             )
         )
@@ -277,7 +277,7 @@ def _register_services(hass: HomeAssistant) -> None:
         vol.Schema(
             {
                 vol.Required("group_id"): cv.string,
-                vol.Optional("signal", default="maaling"): vol.In(["maaling", "klikk", "ingen"]),
+                vol.Optional("signal", default="chirp"): vol.In(["chirp", "clicks", "none"]),
                 vol.Optional("volume"): volume_schema,
             }
         ),

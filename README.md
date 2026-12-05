@@ -8,9 +8,12 @@ Line up the audio of Sendspin players in a
 [Music Assistant](https://music-assistant.io/) sync group, from your phone.
 
 Music Assistant keeps Sendspin players in sync on the network, but every device
-still has its own output latency (sound card, Bluetooth, speaker DSP). Music
-Assistant has a per-player **static delay** setting (`sendspin_static_delay`)
-to compensate. This integration makes that setting easy to use:
+still has its own output latency (sound card, Bluetooth, amplifier, speaker DSP).
+Music Assistant has a per-player **static playback delay** setting
+(`sendspin_static_delay`, 0 to 5000 ms) to compensate. It is latency
+compensation: a **higher value makes the player play earlier** (the client
+schedules audio that many milliseconds ahead). This integration makes that
+setting easy to use:
 
 - a `number` entity per Sendspin player for the delay, so you can put it on any dashboard;
 - a bundled Lovelace card with manual adjustment (±1/±10 ms, slider) and a **Solo** button per player;
@@ -60,7 +63,7 @@ Tokens expire after one year. Home Assistant then asks for a new one (reauthenti
 
 - **Poll interval**: how often groups, players and delays are read (default 30 s).
 - **Home Assistant URL for Music Assistant**: base URL Music Assistant uses to fetch
-  the test signal (`/api/sendspin_sync/signal/<name>.wav`, no authentication, contains
+  the test signal (`/api/sendspin_sync/signal/chirp.wav` or `clicks.wav`, no authentication, contains
   only generated tones). Defaults to Home Assistant's internal URL. If Music Assistant
   runs as an add-on with host networking, `http://127.0.0.1:8123` also works.
 
@@ -92,12 +95,15 @@ The card follows the Home Assistant language (English and Norwegian Bokmål).
 2. The card plays a chirp signal to the group and records every player alone, in the
    order A B C C B A, about 3.5 s per step.
 3. It cross-correlates each recording with the known signal to find when each player is
-   heard, then proposes delays: the latest player gets 0 ms, every other player is
-   delayed by how much earlier it is. Existing delays are taken into account.
-4. Review the table and press *Apply proposal*.
+   heard, then proposes values: the earliest player gets 0 ms, every later player gets
+   as much compensation as it is late. Existing values are taken into account.
+   Recordings that are too quiet or ambiguous are discarded.
+4. Review the table and press *Apply proposal*. Measure once more to confirm: the
+   difference between first and last player should now be a few milliseconds.
 
-Delays can only be positive, so calibration always delays the early players. The
-microphone audio is processed in the browser and never leaves the device.
+Values cannot be negative, so a player that is heard too early cannot be held back;
+calibration advances the late players instead. The microphone audio is processed in the
+browser and never leaves the device.
 
 A player that is a member of several sync groups has one delay for all of them. The card
 warns about this.
@@ -106,7 +112,7 @@ warns about this.
 
 | Service | Fields | What it does |
 | --- | --- | --- |
-| `sendspin_sync.start_session` | `group_id`, `signal` (`maaling` chirps, `klikk` clicks, `ingen` none), `volume` | Save state, set test volume, play the signal to the group |
+| `sendspin_sync.start_session` | `group_id`, `signal` (`chirp`, `clicks`, `none`), `volume` | Save state, set test volume, play the signal to the group (looped) |
 | `sendspin_sync.solo` | `group_id`, `player_id` (empty = all) | Mute every member except one |
 | `sendspin_sync.set_volume` | `group_id`, `volume` | Change the test volume |
 | `sendspin_sync.stop_session` | `group_id` (optional) | Stop the signal and restore everything; returns warnings |
@@ -117,6 +123,8 @@ Only one session runs at a time. An idle session is restored automatically after
 
 ### Restore limits
 
+- The signal is played with repeat set to *one*, so the group never continues into your
+  queue at test volume. The previous repeat mode is restored.
 - A queue that was playing resumes on the same item and position.
 - A paused queue comes back stopped on the same item.
 - If the queue had played to its end, Music Assistant clears it when the test signal is

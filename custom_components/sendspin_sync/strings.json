@@ -72,7 +72,7 @@
         },
         "signal": {
           "name": "Signal",
-          "description": "maaling = chirp train for microphone measurement, klikk = click track for listening, ingen = no signal (keep your own music)."
+          "description": "chirp = chirp train for microphone measurement, clicks = click track for listening, none = no signal (keep your own music)."
         },
         "volume": {
           "name": "Test volume",

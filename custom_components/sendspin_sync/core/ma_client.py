@@ -152,6 +152,9 @@ class MaClient:
     async def queue_resume(self, queue_id: str) -> None:
         await self.command("player_queues/resume", queue_id=queue_id)
 
+    async def queue_repeat(self, queue_id: str, repeat_mode: str) -> None:
+        await self.command("player_queues/repeat", queue_id=queue_id, repeat_mode=repeat_mode)
+
     async def queue_clear(self, queue_id: str) -> None:
         await self.command("player_queues/clear", queue_id=queue_id)
 
