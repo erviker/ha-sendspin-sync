@@ -180,27 +180,43 @@ reported and get no proposal.
   The phone's own input latency is the same for every speaker in a session and
   cancels.
 
-Why not measure each speaker on its own stream? Music Assistant does not expose
-when a stream's first sample is scheduled on the Sendspin timeline, and the browser
-cannot read the Sendspin clock without joining as a Sendspin client. One continuous
-group stream gives all speakers the same timeline instead.
+Why not play to one speaker at a time and measure absolutely? That needs the
+Sendspin server timestamp at which the signal's first sample is scheduled. Music
+Assistant's API only reports a player's elapsed time with about one second of
+precision (`elapsed_time` / `elapsed_time_last_updated`); the exact timestamps are
+only seen by Sendspin clients (MA's authenticated `/sendspin` proxy). Joining as a
+Sendspin client from the browser would need the MA token in the browser and a
+Sendspin client implementation. One continuous group stream gives all speakers the
+same timeline instead; the others just play at volume 0. Speakers are linked
+across sessions through one shared, already measured speaker.
+
+Safety checks: if the final check of the first speaker differs more than 5 ms from
+the walk's prediction (stream or recording interrupted), the drift is implausible
+(at the ±300 ppm limit), the fit residual is above 3 ms, or the walk lasted longer
+than the 6 minute signal without a final check, nothing is proposed. A speaker that
+was poor in this session but has an earlier measurement keeps the earlier value
+(marked with *). The test noise session stops by itself 3 minutes after the card
+was closed.
 
 #### Error budget (typical)
 
 | Source | Size |
 |---|---|
-| Matched filter per window (simulated, down to -20 dB SNR in-band babble/TV) | < 0.1 ms |
+| Matched filter per window (simulated, idealised; down to -20 dB broadband SNR) | < 0.1 ms |
 | Phone clock drift after correction (5–10 ppm residual over a 3 min walk) | ~1 ms (less with the final check) |
 | Distance to the speaker (1 m ± 0.3 m) | ±0.9 ms |
 | Linking a later session through a shared speaker | ~0.5 ms per link |
 | **Total** | **about ±2 ms** |
 
 Offline tests (`tests/js/noise-robustness.test.mjs`, `tests/js/walk-sim.test.mjs`)
-mix the real signal, simulated room echo and babble/child speech, music, TV noise and
-impulsive bursts at +10 to -30 dB, plus phone clock drift, input-latency jitter and
-different distances. Accepted estimates stay within 0.1 ms per speaker and 1 ms end
-to end; when nothing usable is heard (-30 dB babble or TV) the speaker is rejected
-instead of getting a wrong value.
+mix the real signal, simulated room echo and babble/child speech, music, TV noise,
+fan/running-water noise (full energy inside the signal band) and impulsive bursts at
++10 to -30 dB *broadband* SNR at the microphone, plus phone clock drift,
+input-latency jitter and different distances. The simulation is idealised (synthetic
+rooms and noise, no real microphone). Accepted estimates stay within 0.1 ms per
+speaker and 1 ms end to end; when nothing usable is heard (-30 dB babble, TV or fan)
+the speaker is rejected instead of getting a wrong value. The synthetic music has
+little energy in the signal band, which is why it is still measured at -30 dB.
 
 ## Services
 

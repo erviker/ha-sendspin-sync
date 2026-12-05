@@ -27,6 +27,8 @@ _LOGGER = logging.getLogger(__name__)
 
 SIGNAL_PATH = "/api/sendspin_sync/signal/"
 DEFAULT_TIMEOUT_S = 20 * 60
+# the calibration noise is unpleasant: stop it soon when the card goes away
+NOISE_TIMEOUT_S = 3 * 60
 # Some Sendspin clients (7.x with PipeWire) apply volume and mute with a
 # read-modify-write of the sink; two commands milliseconds apart race and the
 # older volume wins. Space them out and always send the volume last.
@@ -146,7 +148,9 @@ class SessionManager:
 
     # start -------------------------------------------------------------------
 
-    async def start(self, group_id: str, signal: str | None, volume: int | None) -> Session:
+    async def start(
+        self, group_id: str, signal: str | None, volume: int | None, solo: str | None = None
+    ) -> Session:
         async with self._lock:
             if self.session is not None:
                 if self.session.group_id == group_id:
@@ -177,9 +181,18 @@ class SessionManager:
                 queue=queue,
                 other_queues=other_queues,
             )
+            if solo is not None and solo not in members:
+                raise SessionError(f"{solo} is not a member of '{group.name}'")
             self.session = session
             try:
-                await asyncio.gather(*(self._unmute(m, session) for m in members))
+                # with a solo player the others are silent before the signal starts
+                await asyncio.gather(
+                    *(
+                        self._mute(m, session) if solo is not None and m != solo else self._unmute(m, session)
+                        for m in members
+                    )
+                )
+                session.solo = solo
                 if signal:
                     session.marker = f"{signal}-{int(time.time() * 1000)}"
                     await self._client.play_media(
@@ -436,11 +449,16 @@ class SessionManager:
         if task and task is not asyncio.current_task():
             task.cancel()
 
+    def _session_timeout(self, session: Session) -> float:
+        if session.signal == "noise":
+            return min(self._timeout_s, NOISE_TIMEOUT_S)
+        return self._timeout_s
+
     async def _watch(self) -> None:
         while self.session is not None:
             await asyncio.sleep(min(30.0, self._timeout_s / 4))
             session = self.session
-            if session and time.time() - session.last_activity > self._timeout_s:
+            if session and time.time() - session.last_activity > self._session_timeout(session):
                 _LOGGER.info("Calibration session idle, auto-restoring %s", session.group_id)
                 self._watchdog = None
                 await self.stop()

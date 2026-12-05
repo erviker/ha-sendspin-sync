@@ -83,7 +83,12 @@ const STRINGS = {
     apply: 'Apply proposal',
     applied: 'Delays saved.',
     cannot_adjust: (name) => `${name} is late but has no adjustable delay.`,
-    saved: 'Measurements saved. A single speaker can be re-measured later together with any one measured speaker.'
+    saved: 'Measurements saved. A single speaker can be re-measured later together with any one measured speaker.',
+    blocked_check: (ms) => `The check of the first speaker differs by ${ms} ms from the start of the walk. The stream or the recording was probably interrupted, so nothing is proposed. Measure again.`,
+    from_history: '* from an earlier measurement',
+    blocked_drift: 'The phone clock drift is implausible, so nothing is proposed. Measure again.',
+    blocked_long: 'The walk took longer than the test signal and the first speaker was not checked again, so nothing is proposed. Measure again, a bit faster, or check the first speaker at the end.',
+    blocked_fit: (ms) => `The measurements do not fit together (${ms} ms residual), so nothing is proposed. Measure again.`
   },
   nb: {
     title: 'Lydsynk',
@@ -152,7 +157,12 @@ const STRINGS = {
     apply: 'Bruk forslag',
     applied: 'Forsinkelsene er lagret.',
     cannot_adjust: (name) => `${name} kommer for sent, men har ingen justerbar forsinkelse.`,
-    saved: 'Målingene er lagret. Én høyttaler kan måles på nytt senere sammen med en hvilken som helst målt høyttaler.'
+    saved: 'Målingene er lagret. Én høyttaler kan måles på nytt senere sammen med en hvilken som helst målt høyttaler.',
+    blocked_check: (ms) => `Kontrollen av første høyttaler avviker ${ms} ms fra starten av runden. Strømmen eller opptaket ble trolig avbrutt, så det gis ikke noe forslag. Mål på nytt.`,
+    from_history: '* fra en tidligere måling',
+    blocked_drift: 'Klokkeavviket i telefonen er urimelig, så det gis ikke noe forslag. Mål på nytt.',
+    blocked_long: 'Runden tok lengre tid enn testsignalet, og første høyttaler ble ikke kontrollert på nytt, så det gis ikke noe forslag. Mål på nytt litt raskere, eller kontroller første høyttaler til slutt.',
+    blocked_fit: (ms) => `Målingene passer ikke sammen (${ms} ms avvik), så det gis ikke noe forslag. Mål på nytt.`
   }
 }
 
@@ -306,6 +316,7 @@ class SendspinSyncCard extends HTMLElement {
 
   disconnectedCallback() {
     clearInterval(this._poll)
+    if (this._wiz) this._wizAbort(null)
   }
 
   t(key, ...args) {
@@ -443,11 +454,17 @@ class SendspinSyncCard extends HTMLElement {
       await this._hass.callService('sendspin_sync', 'start_session', {
         group_id: group.group_id,
         signal: 'noise',
-        volume: this._volume
+        volume: this._volume,
+        solo: picked[0].player_id
       })
       wiz.sessionStarted = true
       wiz.streamGuessSec = wiz.rec.now() + 1.0
-      await this._hass.callService('sendspin_sync', 'solo', { group_id: group.group_id, player_id: picked[0].player_id })
+      // keep the server-side session alive only while this card is open
+      wiz.keepalive = setInterval(() => {
+        this._hass.callWS({ type: 'sendspin_sync/state' }).catch(() => {})
+      }, 20000)
+      wiz.onHide = () => this._wizAbort(null)
+      window.addEventListener('pagehide', wiz.onHide)
       wiz.phase = 'go'
       wiz.status = null
     } catch (err) {
@@ -466,7 +483,8 @@ class SendspinSyncCard extends HTMLElement {
 
   _expectedArrival(m) {
     const wiz = this._wiz
-    if (!wiz.anchor) return { ms: wiz.streamGuessSec * 1000, half: 8 }
+    // before the first lock: widen the search after misses (slow stream start)
+    if (!wiz.anchor) return { ms: wiz.streamGuessSec * 1000 + 4000, half: [8, 16, 28][Math.min(2, wiz.misses || 0)] }
     // a speaker with more compensation is heard earlier
     return { ms: wiz.anchor.ms + (wiz.anchor.delay - this._delayOf(m)), half: 1.5 }
   }
@@ -504,9 +522,12 @@ class SendspinSyncCard extends HTMLElement {
         per.lastSnr = Math.round(res.bandDb - wiz.floorDb)
         if (reason) {
           per.rejected[reason] = (per.rejected[reason] || 0) + 1
+          if (!wiz.anchor) wiz.misses = (wiz.misses || 0) + 1
         } else {
           const arrivalMs = unwrapArrival(res.arrivalMs, guess.ms, wiz.periodMs)
           per.windows.push({ id: m.player_id, tSec: t, arrivalMs })
+          wiz.firstT ??= t
+          wiz.lastT = t
           wiz.anchor = { ms: arrivalMs, delay }
         }
         per.delay = delay
@@ -566,16 +587,28 @@ class SendspinSyncCard extends HTMLElement {
     }
     let fit = fitDrift(kept)
     const first = wiz.speakers[0].player_id
+    let blocked = null
+    let checked = false
     if (wiz.check?.windows.length && fit.latencyMs[first] !== undefined) {
-      // long baseline: the first speaker again at the end pins the drift
+      // the first speaker again at the end: first validate it against the
+      // prediction from the walk, then use the long baseline to pin the drift
       const detrended = wiz.check.windows.map((w) => w.arrivalMs - (fit.ratePpm / 1000) * w.tSec)
       const agg = aggregate(detrended)
       if (agg.quality !== 'poor') {
-        const tol = Math.max(2.5, 3 * 1.4826 * (agg.mad ?? 0)) + 1
-        const back = wiz.check.windows.filter((w, i) => Math.abs(detrended[i] - agg.estimateMs) <= tol)
-        fit = fitDrift([...kept, ...back.map((w) => ({ ...w, id: first }))])
+        const diff = Math.abs(agg.estimateMs - fit.latencyMs[first])
+        if (diff > 5) {
+          blocked = this.t('blocked_check', diff.toFixed(0))
+        } else {
+          const tol = Math.max(2.5, 3 * 1.4826 * (agg.mad ?? 0)) + 1
+          const back = wiz.check.windows.filter((w, i) => Math.abs(detrended[i] - agg.estimateMs) <= tol)
+          fit = fitDrift([...kept, ...back.map((w) => ({ ...w, id: first }))])
+          checked = true
+        }
       }
     }
+    if (!blocked && Math.abs(fit.ratePpm) >= 299) blocked = this.t('blocked_drift')
+    if (!blocked && fit.residualMs > 3) blocked = this.t('blocked_fit', fit.residualMs.toFixed(1))
+    if (!blocked && !checked && wiz.lastT - wiz.firstT > wiz.periodMs / 1000 - 5) blocked = this.t('blocked_long')
     const results = wiz.speakers
       .filter((m) => fit.latencyMs[m.player_id] !== undefined)
       .map((m) => ({
@@ -588,7 +621,7 @@ class SendspinSyncCard extends HTMLElement {
         mad: wiz.per[m.player_id]?.agg?.mad ?? null,
         delay_ms: wiz.per[m.player_id]?.delay ?? null
       }))
-    if (results.length >= 2) {
+    if (results.length >= 2 && !blocked) {
       const session = { id: `s${Date.now()}`, ts: Date.now() / 1000, group_id: wiz.group.group_id, drift_ppm: fit.ratePpm, results }
       try {
         await this._hass.callWS({ type: 'sendspin_sync/save_measurement', session })
@@ -603,8 +636,9 @@ class SendspinSyncCard extends HTMLElement {
     for (const id of ids) if (solved.component[id] !== undefined) comp[solved.component[id]] = (comp[solved.component[id]] || 0) + 1
     const main = Object.entries(comp).sort((a, b) => b[1] - a[1])[0]?.[0]
     const linked = ids.filter((id) => String(solved.component[id]) === main)
-    const proposal = proposeFromLatencies(solved.latencyMs, linked)
+    const proposal = blocked ? {} : proposeFromLatencies(solved.latencyMs, linked)
     this._summary = {
+      blocked,
       group: wiz.group,
       quality,
       proposal,
@@ -626,6 +660,8 @@ class SendspinSyncCard extends HTMLElement {
       } catch (_) {}
       wiz.sessionStarted = false
     }
+    clearInterval(wiz?.keepalive)
+    if (wiz?.onHide) window.removeEventListener('pagehide', wiz.onHide)
     await wiz?.rec?.stop()
     try {
       await wiz?.wakeLock?.release()
@@ -808,14 +844,17 @@ class SendspinSyncCard extends HTMLElement {
       .map((m) => {
         const q = s.quality[m.player_id]
         const v = s.proposal[m.target_id]
-        return `<tr><td>${esc(m.name)}</td><td>${q ? this._qualityBadge(q) : '–'}</td><td>${this._delayOf(m)} ms</td><td><b>${v !== undefined ? v + ' ms' : '–'}</b></td></tr>`
+        const old = v !== undefined && (!q || q === 'poor') ? '*' : ''
+        return `<tr><td>${esc(m.name)}</td><td>${q ? this._qualityBadge(q) : '–'}</td><td>${this._delayOf(m)} ms</td><td><b>${v !== undefined ? v + ' ms' + old : '–'}</b></td></tr>`
       })
       .join('')
     const late = s.group.members.filter((m) => !m.delay_supported && (s.proposal[m.target_id] ?? 0) > 0)
     return `
       <h3>${esc(this.t('summary'))}</h3>
       <table><tr><th>${esc(this.t('col_player'))}</th><th>${esc(this.t('col_quality'))}</th><th>${esc(this.t('col_now'))}</th><th>${esc(this.t('col_new'))}</th></tr>${rows}</table>
-      <p class="help">${esc(this.t('drift', s.driftPpm.toFixed(0)))} ${esc(this.t('saved'))}</p>
+      ${s.group.members.some((m) => s.proposal[m.target_id] !== undefined && (!s.quality[m.player_id] || s.quality[m.player_id] === 'poor')) ? `<p class="help">${esc(this.t('from_history'))}</p>` : ''}
+      <p class="help">${esc(this.t('drift', s.driftPpm.toFixed(0)))} ${s.blocked ? '' : esc(this.t('saved'))}</p>
+      ${s.blocked ? `<p class="warn">${esc(s.blocked)}</p>` : ''}
       ${Object.values(s.quality).includes('poor') ? `<p class="warn">${esc(this.t('too_noisy'))}</p>` : ''}
       ${s.notLinked.length ? `<p class="warn">${esc(this.t('not_linked', s.notLinked.join(', ')))}</p>` : ''}
       ${late.map((m) => `<p class="warn">${esc(this.t('cannot_adjust', m.name))}</p>`).join('')}

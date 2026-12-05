@@ -71,7 +71,7 @@ test('noise robustness sweep', { timeout: 600_000 }, () => {
     console.log(`| ${r.noise} | ${r.snr} dB | ${r.kept}/${r.windows} | ${r.kept ? r.worstWindowErr.toFixed(2) + ' ms' : '-'} | ${fmt(r.result.a)} | ${fmt(r.result.b)} |`)
   }
 
-  // The usual situations must still give a result.
+  // The usual situations must still give a result (SNR is broadband at the mic).
   for (const r of rows.filter((x) => x.snr >= 0)) {
     for (const id of ['a', 'b']) assert.notEqual(r.result[id].quality, 'poor', `${r.noise} ${r.snr} dB ${id} rejected`)
   }

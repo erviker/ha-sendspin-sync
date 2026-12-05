@@ -17,4 +17,6 @@
 - Noise-robust measurement: 6 min band-limited (1.5–8 kHz) noise signal, frequency-domain matched filter with PHAT-β weighting and analytic envelope, impulse gating, clipping and confidence checks, median/MAD aggregation with good/OK/poor quality, noise floor display, longer measurement option.
 - AudioWorklet recording with context frame stamps (analysis never drops samples).
 - Offline test suites: noise robustness sweep and walk simulation.
+- Calibration safety checks (final-check consistency, drift limit, fit residual, walk longer than the signal), widening search before the first lock, keepalive and stop when the card closes, `start_session` can start with only one member audible (`solo`), 3 minute idle timeout for the noise signal.
+- Polyphase resampler (about 20x faster reference preparation on the phone).
 

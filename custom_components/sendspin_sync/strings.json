@@ -101,6 +101,10 @@
         "volume": {
           "name": "Test volume",
           "description": "Volume (0-100) set on every member during the session."
+        },
+        "solo": {
+          "name": "Solo",
+          "description": "Optional player ID that is the only audible member from the start."
         }
       }
     },

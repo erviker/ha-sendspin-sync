@@ -183,7 +183,19 @@ function impulsive(len, r) {
   return out
 }
 
-export const NOISES = { babble, music, tv, impulsive }
+/** Fan, running water or a vacuum cleaner: broadband noise with full energy inside the signal band. */
+function fan(len, r) {
+  const out = new Float32Array(len)
+  let lp = 0
+  for (let n = 0; n < len; n++) {
+    const w = gauss(r)
+    lp = 0.7 * lp + 0.3 * w // gentle roll-off above ~5 kHz
+    out[n] = 0.6 * w + lp
+  }
+  return out
+}
+
+export const NOISES = { babble, music, tv, impulsive, fan }
 
 const rms = (x) => Math.sqrt(x.reduce((a, v) => a + v * v, 0) / x.length)
 

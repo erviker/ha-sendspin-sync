@@ -173,3 +173,27 @@ async def test_snapshot_prefers_protocol_player_state(env):
     await mgr.stop()
     assert fake.player("up_kitchen")["volume_level"] == 42
     assert fake.player("up_kitchen")["volume_muted"] is False
+
+
+async def test_start_with_solo_silences_others_before_the_signal(env):
+    fake, mgr = env
+    await mgr.start("syncgroup_one", "noise", 30, solo="up_office")
+    play_at = next(i for i, (c, _) in enumerate(fake.calls) if c == "player_queues/play_media")
+    kitchen_zero = next(
+        i for i, (c, a) in enumerate(fake.calls)
+        if c == "players/cmd/volume_set" and a["player_id"] == "up_kitchen" and a["volume_level"] == 0
+    )
+    assert kitchen_zero < play_at
+    assert fake.player("up_office")["volume_level"] == 30
+    assert mgr.session.solo == "up_office"
+    await mgr.stop()
+
+
+async def test_noise_session_has_short_idle_timeout(env):
+    _, mgr = env
+    session = await mgr.start("syncgroup_one", "noise", 30)
+    assert mgr._session_timeout(session) <= 180
+    await mgr.stop()
+    session = await mgr.start("syncgroup_one", "clicks", 30)
+    assert mgr._session_timeout(session) == mgr._timeout_s
+    await mgr.stop()

@@ -43,18 +43,41 @@ export function resample(x, fsIn, fsOut, cutoff, zeroCrossings = 8) {
   const outLen = Math.floor(((x.length - 1) * fsOut) / fsIn) + 1
   const y = new Float32Array(outLen)
   const step = fsIn / fsOut
+  const kernel = (d) => {
+    const arg = 2 * fc * d
+    const sinc = arg === 0 ? 1 : Math.sin(Math.PI * arg) / (Math.PI * arg)
+    const w = 0.42 + 0.5 * Math.cos((Math.PI * d) / half) + 0.08 * Math.cos((2 * Math.PI * d) / half)
+    return 2 * fc * sinc * w
+  }
+  // rational ratio with few phases (24k->16k: 2, 48k->16k: 1, 44.1k->16k: 160):
+  // precompute the taps per phase instead of evaluating sin/cos per tap
+  const gcd = (a, b) => (b ? gcd(b, a % b) : a)
+  const g = Number.isInteger(fsIn) && Number.isInteger(fsOut) ? gcd(fsIn, fsOut) : 0
+  const phases = g ? fsOut / g : 0
+  const taps = 2 * half
+  let table = null
+  if (phases && phases <= 4096) {
+    table = new Float32Array(phases * taps)
+    for (let ph = 0; ph < phases; ph++) {
+      const t = ph * step
+      const frac = t - Math.floor(t)
+      for (let j = 0; j < taps; j++) table[ph * taps + j] = kernel(frac - (j - half + 1))
+    }
+  }
   for (let n = 0; n < outLen; n++) {
     const t = n * step
     const center = Math.floor(t)
     let acc = 0
-    const lo = Math.max(0, center - half + 1)
-    const hi = Math.min(x.length - 1, center + half)
-    for (let j = lo; j <= hi; j++) {
-      const d = t - j
-      const arg = 2 * fc * d
-      const sinc = arg === 0 ? 1 : Math.sin(Math.PI * arg) / (Math.PI * arg)
-      const w = 0.42 + 0.5 * Math.cos((Math.PI * d) / half) + 0.08 * Math.cos((2 * Math.PI * d) / half)
-      acc += x[j] * 2 * fc * sinc * w
+    if (table) {
+      const base = (n % phases) * taps
+      const j0 = center - half + 1
+      const lo = Math.max(0, j0)
+      const hi = Math.min(x.length - 1, center + half)
+      for (let j = lo; j <= hi; j++) acc += x[j] * table[base + (j - j0)]
+    } else {
+      const lo = Math.max(0, center - half + 1)
+      const hi = Math.min(x.length - 1, center + half)
+      for (let j = lo; j <= hi; j++) acc += x[j] * kernel(t - j)
     }
     y[n] = acc
   }

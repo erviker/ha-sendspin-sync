@@ -101,6 +101,10 @@
         "volume": {
           "name": "Testvolum",
           "description": "Volum (0-100) for alle medlemmer under økten."
+        },
+        "solo": {
+          "name": "Solo",
+          "description": "Valgfri spiller-ID som er det eneste hørbare medlemmet fra start."
         }
       }
     },

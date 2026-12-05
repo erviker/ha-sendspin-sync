@@ -337,6 +337,7 @@ def _register_services(hass: HomeAssistant) -> None:
                 call.data["group_id"],
                 None if signal == "none" else signal,
                 call.data.get("volume"),
+                call.data.get("solo"),
             )
         )
 
@@ -367,6 +368,7 @@ def _register_services(hass: HomeAssistant) -> None:
                 vol.Required("group_id"): cv.string,
                 vol.Optional("signal", default="noise"): vol.In(["noise", "chirp", "clicks", "none"]),
                 vol.Optional("volume"): volume_schema,
+                vol.Optional("solo"): cv.string,
             }
         ),
         supports_response=SupportsResponse.OPTIONAL,

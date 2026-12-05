@@ -20,6 +20,9 @@ start_session:
           min: 0
           max: 100
           step: 1
+    solo:
+      selector:
+        text:
 solo:
   fields:
     group_id:
