@@ -96,7 +96,7 @@
         },
         "signal": {
           "name": "Signal",
-          "description": "noise = båndbegrenset støy for mikrofonmåling, chirp = chirp-rekke, clicks = klikkespor for lytting, none = uten signal (behold egen musikk)."
+          "description": "musical = myke pentatoniske toner (standard for måling), soft = svak regnaktig støy, noise = presis båndbegrenset støy, pad = akkordflate, chirp = chirp-rekke, clicks = klikkespor for lytting, none = uten signal."
         },
         "volume": {
           "name": "Testvolum",

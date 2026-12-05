@@ -160,11 +160,16 @@ reported and get no proposal.
 
 #### How the measurement works
 
-- **Signal:** 6 minutes of pseudo-random noise, band-limited to 1.5–8 kHz, at about
-  -15 dBFS. Above most of the energy of voices, TV and music, continuous and
-  aperiodic, so every 2 s window has a unique match and ~40 dB of matched-filter
-  processing gain.
-- **Matched filter:** the recording is resampled to 16 kHz, impulsive frames
+- **Test sound** (*Testlyd* in the card), all 6 minutes long and non-repeating,
+  with a 1.5 s fade-in and a fade-out when the session stops:
+  - *Musical* (default): soft kalimba-like notes from a pentatonic scale at random
+    times and pitches, each with a short bright "tine" click for a sharp peak.
+    About 9 dB quieter than *Precise*. 3 s windows, about 13 s per speaker.
+  - *Soft*: rain/surf-like pink noise with the top octave rolled off and slow swells,
+    about 17 dB quieter than *Precise*. 4 s windows, about 17 s per speaker.
+  - *Precise*: band-limited noise 1.5–8 kHz at about -15 dBFS. Fastest (2 s windows,
+    about 9 s per speaker) and the most robust, but harsh.
+- **Matched filter:** in the band of the chosen sound, the recording is resampled to 16 kHz, impulsive frames
   (shouts, bangs, clatter: 10 ms frames more than 8× the window's median in-band
   energy) are cut out, and the window is cross-correlated with the reference in the
   frequency domain, limited to the signal band (zero phase, no delay bias) with
@@ -248,7 +253,26 @@ automations refer to them.
 - If the queue had played to its end, Music Assistant clears it when the test signal is
   enqueued. The integration rebuilds it from the saved items (position is lost).
 
+## Test sound comparison
+
+Same speaker volume and room noise for all sounds (the noise level is set relative to
+*Precise*, so quieter sounds see a lower SNR). Simulated, idealised: accepted error /
+time per speaker, or rejected.
+
+| Sound | Noise | +10 dB | 0 dB | -10 dB | -20 dB |
+|---|---|---|---|---|---|
+| Precise | babble / TV / fan | 0.01 ms, 9 s | 0.01 ms, 9 s | 0.01 ms, 9 s | 0.01 ms, 9 s |
+| Musical | babble | 0.00 ms, 13 s | 0.01 ms, 13 s | 0.01 ms, 32 s | rejected |
+| Musical | TV | 0.00 ms, 13 s | 0.00 ms, 13 s | 0.01 ms, 23 s | rejected |
+| Soft | babble | 0.00 ms, 17 s | 0.01 ms, 17 s | 0.00 ms, 26 s | rejected |
+| Soft | TV | 0.00 ms, 17 s | 0.01 ms, 17 s | 0.01 ms, 34 s | rejected |
+
+In a loud room, use *Precise*, *Longer measurement* or a higher test volume.
+
 ## Development
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the dev loop (local dev Home Assistant
+with a fake Music Assistant) and the release flow.
 
 ```sh
 pip install -r requirements_test.txt

@@ -22,6 +22,8 @@ class SendspinPlayer:
     delay_ms: int | None = None
     # "ok" | "unsupported" (client/MA has no static delay) | "offline" | "unknown"
     delay_status: str = "unknown"
+    # False when MA lists the Sendspin output as unavailable (stale or offline)
+    target_available: bool = True
     groups: list[str] = field(default_factory=list)
 
 
@@ -88,6 +90,10 @@ def build_sendspin_players(
         if target is None:
             continue
         pid = str(player["player_id"])
+        proto = next(
+            (o for o in player.get("output_protocols") or [] if o.get("output_protocol_id") == target),
+            None,
+        )
         result[pid] = SendspinPlayer(
             player_id=pid,
             target_id=target,
@@ -95,6 +101,7 @@ def build_sendspin_players(
             available=bool(player.get("available", False)),
             volume_level=player.get("volume_level"),
             volume_muted=player.get("volume_muted"),
+            target_available=bool(proto.get("available", True)) if proto else True,
         )
     for group in groups:
         for member in group.members:

@@ -1,0 +1,80 @@
+<!doctype html><html><head><meta charset="utf-8"></head><body><pre id="out">pending</pre>
+<!-- Card wizard end to end: synthetic room (speaker B 61.7 ms after A) through a
+     MediaStream as the microphone, real AudioWorklet recording and analysis. -->
+<script>window.__errors=[];addEventListener('error',e=>__errors.push(String(e.message)));addEventListener('unhandledrejection',e=>__errors.push('rej '+String(e.reason&&e.reason.stack||e.reason)))</script>
+<script type="module">
+import '/frontend/sendspin-sync-card.js?v=e2e'
+const aggregateQ = (ws) => ws.length
+const SIGNAL = new URLSearchParams(location.search).get('signal') || 'musical'
+const INFO = { noise: { band: [1500, 7800], window: 2 }, soft: { band: [400, 4500], window: 4 }, musical: { band: [450, 7800], window: 3 } }[SIGNAL]
+const report = (o) => { document.getElementById('out').textContent = JSON.stringify(o, null, 1); fetch('/result', {method:'POST', body: JSON.stringify(o)}) }
+const sleep = (ms) => new Promise(r => setTimeout(r, ms))
+// --- synthetic room inside the recorder's own AudioContext (a MediaStream
+// bridge between two contexts drops 10 ms blocks in headless Chromium):
+// speaker B is 61.7 ms after A, plus noise. getUserMedia returns an empty
+// stream and createMediaStreamSource returns the room instead.
+const wavBuf = await (await fetch('signal.wav')).arrayBuffer()
+const dv = new DataView(wavBuf)
+const pcm = new Float32Array((wavBuf.byteLength - 44) / 2)
+for (let i = 0; i < pcm.length; i++) pcm[i] = dv.getInt16(44 + 2 * i, true) / 32768
+const gains = {}
+let src = null
+navigator.mediaDevices.getUserMedia = async () => new MediaStream()
+AudioContext.prototype.createMediaStreamSource = function () {
+  const ab = new AudioBuffer({ length: pcm.length, numberOfChannels: 1, sampleRate: 24000 })
+  ab.copyToChannel(pcm, 0)
+  src = this.createBufferSource(); src.buffer = ab; src.loop = true
+  const mix = this.createGain()
+  for (const [id, d] of [['pA', 0.120], ['pB', 0.1817]]) {
+    const dl = this.createDelay(2); dl.delayTime.value = d
+    const g = this.createGain(); g.gain.value = 0.3
+    src.connect(dl); dl.connect(g); g.connect(mix); gains[id] = g
+  }
+  const nb = this.createBuffer(1, this.sampleRate * 2, this.sampleRate); const ch = nb.getChannelData(0)
+  for (let i = 0; i < ch.length; i++) ch[i] = (Math.random() * 2 - 1) * 0.02
+  const ns = this.createBufferSource(); ns.buffer = nb; ns.loop = true; ns.connect(mix); ns.start()
+  return mix
+}
+let started = false
+// --- fake hass
+const calls = []
+const members = [
+  { player_id: 'pA', target_id: 'tA', name: 'Kjøkken', sendspin: true, available: true, delay_supported: true, delay_ms: 0, delay_status: 'ok', entity_id: 'number.a', other_groups: [] },
+  { player_id: 'pB', target_id: 'tB', name: 'Kontor', sendspin: true, available: true, delay_supported: true, delay_ms: 0, delay_status: 'ok', entity_id: 'number.b', other_groups: [] }]
+let sessions = []
+const hass = {
+  language: 'nb', states: { 'number.a': { state: '0' }, 'number.b': { state: '0' } },
+  callWS: async (msg) => {
+    calls.push(['ws', msg.type, msg.service || ''])
+    if (msg.type === 'sendspin_sync/state') return { configured: true, groups: [{ group_id: 'g', name: 'Oppe', members }], session: null, signals: { [SIGNAL]: { url: '/signal.wav', ...INFO } }, default_signal: SIGNAL }
+    if (msg.type === 'sendspin_sync/measurements') return { sessions }
+    if (msg.type === 'sendspin_sync/save_measurement') { sessions.push(msg.session); return { count: sessions.length } }
+    if (msg.type === 'call_service') return { response: { restored: true, warnings: [] } }
+  },
+  callService: async (d, s, data) => {
+    calls.push([d, s, data.player_id || data.entity_id || '', data.value ?? ''])
+    if (s === 'start_session' && !started) { started = true; src.start() }
+    if (s === 'solo') for (const id in gains) gains[id].gain.value = (!data.player_id || data.player_id === id) ? 0.3 : 0
+  }
+}
+const card = document.createElement('sendspin-sync-card'); card.setConfig({}); document.body.appendChild(card); card.hass = hass
+try {
+  await sleep(500)
+  await card._wizStart()
+  if (!card._wiz) throw new Error('wizard did not start: ' + card._message)
+  await card._wizMeasure(false)
+  const qa = card._wiz?.per?.pA?.agg
+  await card._wizNext()
+  await card._wizMeasure(false)
+  const qb = card._wiz?.per?.pB?.agg
+  await card._wizCheckFirst()
+  await card._wizMeasure(false)
+  const qc = card._wiz?.check && aggregateQ(card._wiz.check.windows)
+  const tPrep = window.__tPrep
+  window.__dbg = { A: card._wiz.per.pA.windows.map(w => [w.tSec.toFixed(2), w.arrivalMs.toFixed(2)]), B: card._wiz.per.pB.windows.map(w => [w.tSec.toFixed(2), w.arrivalMs.toFixed(2)]), C: card._wiz.check.windows.map(w => [w.tSec.toFixed(2), w.arrivalMs.toFixed(2)]) }
+  await card._wizFinish()
+  report({ dbg: window.__dbg, errors: __errors, message: card._message, qa: qa && qa.quality, qb: qb && qb.quality, qc, blocked: card._summary && card._summary.blocked, summary: card._summary && { proposal: card._summary.proposal, quality: card._summary.quality, drift: card._summary.driftPpm }, saved: sessions, text: card.shadowRoot.querySelector('.card-content')?.textContent.replace(/\s+/g, ' ').slice(0, 900), calls })
+} catch (e) { report({ errors: [...__errors, String(e.stack || e)], message: card._message }) }
+</script>
+<img src="/wait">
+</body></html>

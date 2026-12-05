@@ -345,6 +345,16 @@ class SessionManager:
 
         gid = session.group_id
         if session.queue is not None:
+            # fade the audible members out instead of cutting the signal
+            audible = [m for m in session.members if m not in session.muted_by_volume]
+            level = session.volume if session.volume is not None else 30
+            for factor in (0.5, 0.25, 0.0):
+                for member in audible:
+                    try:
+                        await self._client.volume_set(member, int(level * factor))
+                    except MaError:
+                        pass
+                await asyncio.sleep(self._gap)
             await attempt("stop test signal", self._client.queue_stop(gid))
 
         async def restore_member(member: str, level: int | None, muted: bool | None) -> None:
@@ -450,7 +460,7 @@ class SessionManager:
             task.cancel()
 
     def _session_timeout(self, session: Session) -> float:
-        if session.signal == "noise":
+        if session.signal in ("noise", "soft", "musical", "pad"):
             return min(self._timeout_s, NOISE_TIMEOUT_S)
         return self._timeout_s
 

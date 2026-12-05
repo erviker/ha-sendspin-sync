@@ -38,3 +38,13 @@ def test_noise_signal_format_and_tag():
     assert _read(data) == (24000, 1, 2, 5 * 24000)
     assert signals.content_tag(data) == signals.content_tag(data) and len(signals.content_tag(data)) == 12
     assert "noise" in signals.SIGNALS
+
+
+def test_pleasant_signals_render():
+    pytest = __import__("pytest")
+    pytest.importorskip("numpy")
+    for name in ("soft", "musical", "pad"):
+        data = signals.render_short(name, 3)
+        assert _read(data) == (24000, 1, 2, 3 * 24000)
+        assert data == signals.render_short(name, 3)  # deterministic
+    assert set(signals.SIGNAL_INFO) >= {"noise", "soft", "musical"}

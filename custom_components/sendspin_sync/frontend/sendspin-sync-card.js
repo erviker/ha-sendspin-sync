@@ -1,5 +1,6 @@
 // Sendspin Sync calibration card. Auto-loaded by the sendspin_sync integration.
-import {
+// load the math module with the same ?v= (version + content hash) as this file
+const {
   WORK_RATE,
   aggregate,
   bandLevelDb,
@@ -12,7 +13,7 @@ import {
   rejectReason,
   solveSessions,
   unwrapArrival
-} from './sync-math.js?v=0.2.0'
+} = await import(new URL(`./sync-math.js${new URL(import.meta.url).search}`, import.meta.url).href)
 
 const STRINGS = {
   en: {
@@ -48,6 +49,10 @@ const STRINGS = {
     wiz_hist: (d) => `measured ${d}`,
     wiz_need_two: 'Pick at least two speakers. To re-measure one speaker, also pick one that was measured before.',
     wiz_long: 'Longer measurement (noisy rooms)',
+    wiz_sound: 'Test sound',
+    snd_musical: 'Musical (soft notes)',
+    snd_soft: 'Soft (like rain)',
+    snd_noise: 'Precise (noise, fastest)',
     wiz_start: 'Start calibration',
     wiz_insecure: 'The microphone needs a secure connection. Open Home Assistant over HTTPS (or the companion app) to measure.',
     wiz_no_mic: 'This browser does not give access to the microphone.',
@@ -122,6 +127,10 @@ const STRINGS = {
     wiz_hist: (d) => `målt ${d}`,
     wiz_need_two: 'Velg minst to høyttalere. For å måle én høyttaler på nytt, velg også én som er målt før.',
     wiz_long: 'Lengre måling (støyende rom)',
+    wiz_sound: 'Testlyd',
+    snd_musical: 'Musikalsk (myke toner)',
+    snd_soft: 'Myk (som regn)',
+    snd_noise: 'Presis (støy, raskest)',
     wiz_start: 'Start kalibrering',
     wiz_insecure: 'Mikrofonen krever sikker tilkobling. Åpne Home Assistant over HTTPS (eller i appen) for å måle.',
     wiz_no_mic: 'Denne nettleseren gir ikke tilgang til mikrofonen.',
@@ -167,10 +176,9 @@ const STRINGS = {
 }
 
 const SETTLE_SEC = 1.0
-const WINDOW_SEC = 2.0
 const TARGET_WINDOWS = 4
-const SPEAKER_TIMEOUT_SEC = 25
-const SPEAKER_TIMEOUT_LONG_SEC = 50
+// seconds per speaker before giving up (doubled with "longer measurement")
+const SPEAKER_TIMEOUT_SEC = { noise: 25, musical: 40, soft: 45 }
 
 const esc = (s) =>
   String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
@@ -283,6 +291,7 @@ class SendspinSyncCard extends HTMLElement {
     this._history = []
     this._picked = null
     this._long = false
+    this._sound = null
   }
 
   setConfig(config) {
@@ -419,7 +428,13 @@ class SendspinSyncCard extends HTMLElement {
     if (!navigator.mediaDevices?.getUserMedia) return this._flash(this.t('wiz_no_mic'))
     const picked = this._measurable(group).filter((m) => this._picked?.has(m.player_id) ?? true)
     if (picked.length < 2) return this._flash(this.t('wiz_need_two'))
+    const sound = this._sound || this._data.default_signal || 'musical'
+    const info = this._data.signals?.[sound]
+    if (!info) return this._flash(`${this.t('error')}: no signal ${sound}`)
     const wiz = (this._wiz = {
+      signal: sound,
+      band: info.band,
+      windowSec: info.window,
       group,
       speakers: picked,
       idx: 0,
@@ -433,7 +448,7 @@ class SendspinSyncCard extends HTMLElement {
     this._busy = true
     this._render()
     try {
-      const resp = await fetch(this._data.signal_url, { cache: 'force-cache' })
+      const resp = await fetch(info.url, { cache: 'force-cache' })
       if (!resp.ok) throw new Error(`signal HTTP ${resp.status}`)
       const wav = parseWav(await resp.arrayBuffer())
       wiz.periodMs = (wav.samples.length / wav.sampleRate) * 1000
@@ -447,13 +462,13 @@ class SendspinSyncCard extends HTMLElement {
       this._render()
       await sleep(300)
       const t = wiz.rec.now()
-      wiz.floorDb = bandLevelDb(await wiz.rec.segment(t, 1.5), wiz.rec.rate)
+      wiz.floorDb = bandLevelDb(await wiz.rec.segment(t, 1.5), wiz.rec.rate, wiz.band)
       wiz.status = this.t('wiz_starting')
       this._render()
       // every member stays in the stream (one timeline); all but one are turned down
       await this._hass.callService('sendspin_sync', 'start_session', {
         group_id: group.group_id,
-        signal: 'noise',
+        signal: sound,
         volume: this._volume,
         solo: picked[0].player_id
       })
@@ -507,16 +522,16 @@ class SendspinSyncCard extends HTMLElement {
     try {
       await this._hass.callService('sendspin_sync', 'solo', { group_id: wiz.group.group_id, player_id: m.player_id })
       let t = wiz.rec.now() + SETTLE_SEC
-      const deadline = wiz.rec.now() + (this._long ? SPEAKER_TIMEOUT_LONG_SEC : SPEAKER_TIMEOUT_SEC)
+      const deadline = wiz.rec.now() + (SPEAKER_TIMEOUT_SEC[wiz.signal] ?? 40) * (this._long ? 2 : 1)
       const delay = this._delayOf(m)
       while (wiz.rec.now() < deadline) {
         if (!wiz.rec.continuous()) throw new Error(this.t('broken'))
-        const segment = await wiz.rec.segment(t, WINDOW_SEC)
+        const segment = await wiz.rec.segment(t, wiz.windowSec)
         const guess = this._expectedArrival(m)
         const periodSamples = wiz.refWork.length
         const res = measureWindowAt(
           wiz.refWork, segment, wiz.rec.rate, t,
-          expectedPosition(t, guess.ms, periodSamples), guess.half * WORK_RATE
+          expectedPosition(t, guess.ms, periodSamples), guess.half * WORK_RATE, wiz.band
         )
         const reason = rejectReason(res)
         per.lastSnr = Math.round(res.bandDb - wiz.floorDb)
@@ -534,7 +549,7 @@ class SendspinSyncCard extends HTMLElement {
         per.agg = aggregate(per.windows.map((w) => w.arrivalMs))
         this._render()
         if (per.agg.n >= TARGET_WINDOWS && per.agg.quality === 'good') break
-        t += WINDOW_SEC + 0.1
+        t += wiz.windowSec + 0.1
         await sleep(0)
       }
     } catch (err) {
@@ -596,6 +611,7 @@ class SendspinSyncCard extends HTMLElement {
       const agg = aggregate(detrended)
       if (agg.quality !== 'poor') {
         const diff = Math.abs(agg.estimateMs - fit.latencyMs[first])
+        wiz.checkDiffMs = diff
         if (diff > 5) {
           blocked = this.t('blocked_check', diff.toFixed(0))
         } else {
@@ -619,10 +635,23 @@ class SendspinSyncCard extends HTMLElement {
         quality: quality[m.player_id],
         n: wiz.per[m.player_id]?.agg?.n ?? 0,
         mad: wiz.per[m.player_id]?.agg?.mad ?? null,
-        delay_ms: wiz.per[m.player_id]?.delay ?? null
+        delay_ms: wiz.per[m.player_id]?.delay ?? null,
+        snr_db: wiz.per[m.player_id]?.lastSnr ?? null,
+        rejected: wiz.per[m.player_id]?.rejected ?? {}
       }))
     if (results.length >= 2 && !blocked) {
-      const session = { id: `s${Date.now()}`, ts: Date.now() / 1000, group_id: wiz.group.group_id, drift_ppm: fit.ratePpm, results }
+      const session = {
+        id: `s${Date.now()}`,
+        ts: Date.now() / 1000,
+        group_id: wiz.group.group_id,
+        drift_ppm: fit.ratePpm,
+        residual_ms: fit.residualMs,
+        checked,
+        check_diff_ms: wiz.checkDiffMs ?? null,
+        floor_db: wiz.floorDb ?? null,
+        signal: wiz.signal ?? 'noise',
+        results
+      }
       try {
         await this._hass.callWS({ type: 'sendspin_sync/save_measurement', session })
       } catch (err) {
@@ -794,6 +823,10 @@ class SendspinSyncCard extends HTMLElement {
         ${!window.isSecureContext ? `<p class="warn">${esc(this.t('wiz_insecure'))}</p>` : ''}
         <div class="picks"><span class="help">${esc(this.t('wiz_pick'))}</span>${picks}</div>
         <div class="row">
+          <label>${esc(this.t('wiz_sound'))}
+            <select data-act="sound">
+              ${['musical', 'soft', 'noise'].filter((n) => this._data?.signals?.[n]).map((n) => `<option value="${n}" ${n === (this._sound || this._data.default_signal) ? 'selected' : ''}>${esc(this.t('snd_' + n))}</option>`).join('')}
+            </select></label>
           <label>${esc(this.t('volume'))} <input type="range" min="5" max="100" value="${this._volume}" data-act="volume-pre"></label>
           <label class="pick"><input type="checkbox" data-act="long" ${this._long ? 'checked' : ''}> ${esc(this.t('wiz_long'))}</label>
         </div>
@@ -876,6 +909,7 @@ class SendspinSyncCard extends HTMLElement {
       else if (act === 'signal') on('change', () => (this._signal = el.value))
       else if (act === 'volume-pre') on('change', () => (this._volume = Number(el.value)))
       else if (act === 'long') on('change', () => (this._long = el.checked))
+      else if (act === 'sound') on('change', () => (this._sound = el.value))
       else if (act === 'pick')
         on('change', () => {
           this._picked ||= new Set(this._measurable(group).map((m) => m.player_id))

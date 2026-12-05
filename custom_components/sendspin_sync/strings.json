@@ -96,7 +96,7 @@
         },
         "signal": {
           "name": "Signal",
-          "description": "noise = band-limited noise for the microphone measurement, chirp = chirp train, clicks = click track for listening, none = no signal (keep your own music)."
+          "description": "musical = soft pentatonic plucks (default for measuring), soft = quiet rain-like noise, noise = precise band-limited noise, pad = chord pad, chirp = chirp train, clicks = click track for listening, none = no signal."
         },
         "volume": {
           "name": "Test volume",

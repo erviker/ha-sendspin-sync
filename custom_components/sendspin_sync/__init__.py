@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -72,7 +73,9 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     await hass.http.async_register_static_paths(
         [StaticPathConfig(STATIC_URL, str(Path(__file__).parent / "frontend"), cache_headers=False)]
     )
-    add_extra_js_url(hass, f"{STATIC_URL}/{CARD_FILE}?v={VERSION}")
+    # version plus content hash: a changed card is picked up by a hard refresh
+    tag = await hass.async_add_executor_job(_frontend_tag)
+    add_extra_js_url(hass, f"{STATIC_URL}/{CARD_FILE}?v={VERSION}-{tag}")
     hass.http.register_view(SignalView())
     websocket_api.async_register_command(hass, ws_state)
     websocket_api.async_register_command(hass, ws_measurements)
@@ -82,13 +85,22 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     return True
 
 
+def _frontend_tag() -> str:
+    digest = hashlib.sha1()
+    for path in sorted((Path(__file__).parent / "frontend").glob("*.js")):
+        digest.update(path.read_bytes())
+    return digest.hexdigest()[:8]
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: SendspinSyncConfigEntry) -> bool:
     client = MaClient(async_get_clientsession(hass), entry.data[CONF_URL], entry.data[CONF_TOKEN])
     coordinator = SendspinSyncCoordinator(hass, entry, client)
     await coordinator.async_config_entry_first_refresh()
     sessions = SessionManager(client, signal_base_url(hass, entry))
     entry.runtime_data = RuntimeData(client, coordinator, sessions)
-    entry.async_create_background_task(hass, get_signal(hass, "noise"), "sendspin_sync signal")
+    entry.async_create_background_task(
+        hass, get_signal(hass, DEFAULT_MEASURE_SIGNAL), "sendspin_sync signal"
+    )
 
     async def _restore_on_stop(_event: Any) -> None:
         await _safe_stop(sessions)
@@ -150,12 +162,28 @@ _SIGNAL_CACHE: dict[str, tuple[bytes, str]] = {}
 _SIGNAL_LOCK = asyncio.Lock()
 
 
+MEASURE_SIGNALS = ("musical", "soft", "noise")
+DEFAULT_MEASURE_SIGNAL = "musical"
+
+
+def signal_tag(name: str) -> str:
+    """Version tag for a signal URL without rendering it: the output is
+    deterministic for an integration version and numpy version."""
+    try:
+        import numpy
+
+        npv = numpy.__version__
+    except ImportError:
+        npv = "none"
+    return hashlib.sha1(f"{VERSION}-{name}-{npv}".encode()).hexdigest()[:12]
+
+
 async def get_signal(hass: HomeAssistant, name: str) -> tuple[bytes, str]:
-    """Rendered signal and its content tag (rendered once, in the executor)."""
+    """Rendered signal and its tag (rendered once, in the executor)."""
     async with _SIGNAL_LOCK:
         if name not in _SIGNAL_CACHE:
             data = await hass.async_add_executor_job(signals.render, name)
-            _SIGNAL_CACHE[name] = (data, signals.content_tag(data))
+            _SIGNAL_CACHE[name] = (data, signal_tag(name))
         return _SIGNAL_CACHE[name]
 
 
@@ -213,6 +241,8 @@ _RESULT_SCHEMA = vol.Schema(
         vol.Optional("n"): int,
         vol.Optional("mad"): vol.Any(None, vol.Coerce(float)),
         vol.Optional("delay_ms"): vol.Any(None, vol.Coerce(float)),
+        vol.Optional("snr_db"): vol.Any(None, vol.Coerce(float)),
+        vol.Optional("rejected"): vol.Any(None, {str: int}),
     },
     extra=vol.REMOVE_EXTRA,
 )
@@ -226,6 +256,11 @@ _RESULT_SCHEMA = vol.Schema(
             vol.Required("ts"): vol.Coerce(float),
             vol.Optional("group_id"): str,
             vol.Optional("drift_ppm"): vol.Any(None, vol.Coerce(float)),
+            vol.Optional("residual_ms"): vol.Any(None, vol.Coerce(float)),
+            vol.Optional("checked"): vol.Any(None, bool),
+            vol.Optional("check_diff_ms"): vol.Any(None, vol.Coerce(float)),
+            vol.Optional("floor_db"): vol.Any(None, vol.Coerce(float)),
+            vol.Optional("signal"): vol.Any(None, str),
             vol.Required("results"): [_RESULT_SCHEMA],
         },
     }
@@ -304,9 +339,14 @@ def _state_payload(hass: HomeAssistant, rt: RuntimeData) -> dict[str, Any]:
         "groups": groups,
         "session": session.as_dict() if session else None,
         "last_report": rt.sessions.last_report,
-        "signal_url": f"{SIGNAL_PATH}noise.wav?v={_SIGNAL_CACHE['noise'][1]}"
-        if "noise" in _SIGNAL_CACHE
-        else None,
+        "signals": {
+            name: {
+                "url": f"{SIGNAL_PATH}{name}.wav?v={signal_tag(name)}",
+                **signals.SIGNAL_INFO[name],
+            }
+            for name in MEASURE_SIGNALS
+        },
+        "default_signal": DEFAULT_MEASURE_SIGNAL,
     }
 
 
@@ -322,7 +362,6 @@ async def ws_state(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
         return
     if msg["refresh"]:
         await rt.coordinator.async_refresh()
-    await get_signal(hass, "noise")
     rt.sessions.touch()
     connection.send_result(msg["id"], _state_payload(hass, rt))
 
@@ -344,7 +383,7 @@ def _register_services(hass: HomeAssistant) -> None:
 
     async def start(call: ServiceCall) -> ServiceResponse:
         rt = _runtime(hass)
-        signal = call.data.get("signal", "noise")
+        signal = call.data.get("signal", DEFAULT_MEASURE_SIGNAL)
         return await run(
             rt.sessions.start(
                 call.data["group_id"],
@@ -379,7 +418,9 @@ def _register_services(hass: HomeAssistant) -> None:
         vol.Schema(
             {
                 vol.Required("group_id"): cv.string,
-                vol.Optional("signal", default="noise"): vol.In(["noise", "chirp", "clicks", "none"]),
+                vol.Optional("signal", default="musical"): vol.In(
+                    ["musical", "soft", "noise", "pad", "chirp", "clicks", "none"]
+                ),
                 vol.Optional("volume"): volume_schema,
                 vol.Optional("solo"): cv.string,
             }

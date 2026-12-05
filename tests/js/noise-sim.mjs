@@ -13,15 +13,28 @@ export const REC_RATE = 48000
 const here = path.dirname(fileURLToPath(import.meta.url))
 const pkgDir = path.resolve(here, '../../custom_components/sendspin_sync')
 
-/** Render a served signal; `noise` is shortened to `seconds` to keep tests fast. */
+/**
+ * Render a served signal. Measurement signals are shortened to `seconds` to keep
+ * tests fast. `soft`, `musical` and `pad` need numpy: set PYTHON to an
+ * interpreter that has it (Home Assistant always does).
+ */
 export function renderSignal(name, seconds = 60) {
-  const expr = name === 'noise' ? `signals.render_noise(${seconds}, use_numpy=False)` : `signals.render(${JSON.stringify(name)})`
+  const short = ['noise', 'soft', 'musical', 'pad'].includes(name)
+  const expr = short ? `signals.render_short(${JSON.stringify(name)}, ${seconds})` : `signals.render(${JSON.stringify(name)})`
   const out = execFileSync(
-    'python3',
+    process.env.PYTHON || 'python3',
     ['-c', `import sys; sys.path.insert(0, ${JSON.stringify(pkgDir)}); from core import signals; sys.stdout.buffer.write(${expr})`],
     { maxBuffer: 64 * 1024 * 1024 }
   )
   return parseWav(out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength))
+}
+
+/** Correlation band and window length per signal (mirrors core/signals.py SIGNAL_INFO). */
+export const SIGNAL_INFO = {
+  noise: { band: [1500, 7800], window: 2.0 },
+  soft: { band: [400, 4500], window: 4.0 },
+  musical: { band: [450, 7800], window: 3.0 },
+  pad: { band: [1500, 7800], window: 4.0 }
 }
 
 export function rng(seed) {
@@ -197,7 +210,7 @@ function fan(len, r) {
 
 export const NOISES = { babble, music, tv, impulsive, fan }
 
-const rms = (x) => Math.sqrt(x.reduce((a, v) => a + v * v, 0) / x.length)
+export const rms = (x) => Math.sqrt(x.reduce((a, v) => a + v * v, 0) / x.length)
 
 /**
  * Mic recording of one window: speaker (through the room) plus noise at

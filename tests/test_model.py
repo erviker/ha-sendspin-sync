@@ -35,3 +35,12 @@ def test_delay_status():
     assert delay_status(p) == "offline"
     p.delay_supported = True
     assert delay_status(p) == "ok"
+
+
+def test_unavailable_sendspin_output_is_flagged():
+    players = default_players()
+    office = next(p for p in players if p["player_id"] == "up_office")
+    office["output_protocols"][1]["available"] = False
+    result = build_sendspin_players(players, build_groups(players))
+    assert result["up_office"].target_available is False
+    assert result["up_kitchen"].target_available is True

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.3.0
 
 - First version.
 - Config flow with **Log in with Music Assistant**: the browser logs in on the Music Assistant login page (local user or Home Assistant provider), the integration's callback receives the session and exchanges it for a long-lived admin token, then revokes the session. Manual token entry as fallback. Reauth and reconfigure use the same login. Options flow for poll interval and the Home Assistant URL used for the test signal.
@@ -20,3 +20,9 @@
 - Calibration safety checks (final-check consistency, drift limit, fit residual, walk longer than the signal), widening search before the first lock, keepalive and stop when the card closes, `start_session` can start with only one member audible (`solo`), 3 minute idle timeout for the noise signal.
 - Polyphase resampler (about 20x faster reference preparation on the phone).
 - Devices of Sendspin players that Music Assistant no longer knows (for example after a Sendspin 9 upgrade, which changes the client identity) can be deleted from the device page.
+- Pleasant test sounds: *Musical* (default, pentatonic plucks) and *Soft* (rain-like), with *Precise* noise as an option; per-sound correlation band and window length; fade-out when a session stops.
+- Calibration sessions store diagnostics (fit residual, final check, noise floor, per speaker SNR and rejected windows).
+- The coordinator no longer asks MA about Sendspin outputs it lists as unavailable (that only logged errors in MA).
+- Card URL carries a content hash; the card loads its math module with the same version.
+- Dev loop (`make dev`, fake Music Assistant), headless browser test of the wizard, release script, CONTRIBUTING.md.
+

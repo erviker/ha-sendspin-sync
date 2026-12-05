@@ -52,6 +52,11 @@ class SendspinSyncCoordinator(DataUpdateCoordinator[SyncData]):
             players = build_sendspin_players(raw, groups)
 
             async def fill(player: SendspinPlayer) -> None:
+                if not player.target_available:
+                    # asking MA about an output it cannot reach only logs errors there
+                    player.delay_supported, player.delay_ms = False, None
+                    player.delay_status = "offline"
+                    return
                 try:
                     supported, value = await self.client.get_delay(player.target_id)
                 except MaAuthError:

@@ -1,7 +1,7 @@
 """Constants for sendspin_sync."""
 
 DOMAIN = "sendspin_sync"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 CONF_URL = "url"
 CONF_TOKEN = "token"

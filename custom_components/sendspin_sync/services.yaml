@@ -6,11 +6,14 @@ start_session:
       selector:
         text:
     signal:
-      default: noise
+      default: musical
       selector:
         select:
           options:
+            - musical
+            - soft
             - noise
+            - pad
             - chirp
             - clicks
             - none

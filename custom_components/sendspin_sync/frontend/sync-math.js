@@ -275,11 +275,11 @@ export const GATE_RATIO = 8
  * impulsive frames (shouts, bangs, clatter) whose in-band energy is far above
  * the window's median, so they cannot dominate the matched filter.
  */
-export function conditionWindow(segment, recRate) {
+export function conditionWindow(segment, recRate, band = BAND) {
   let clipped = 0
   for (let i = 0; i < segment.length; i++) if (Math.abs(segment[i]) >= 0.985) clipped++
   const work = resample(segment, recRate, WORK_RATE, WORK_CUTOFF)
-  const hp = highpass(work, WORK_RATE, BAND[0])
+  const hp = highpass(work, WORK_RATE, band[0])
   const frame = Math.round((GATE_FRAME_MS / 1000) * WORK_RATE)
   const frames = Math.floor(work.length / frame)
   const energy = new Float64Array(frames)
@@ -328,7 +328,7 @@ export function measureWindow(correlator, segment, recRate, startSec) {
 }
 
 /** In-band (BAND) level of a recording segment, dB relative to full scale. */
-export function bandLevelDb(segment, recRate) {
+export function bandLevelDb(segment, recRate, band = BAND) {
   const work = resample(segment, recRate, WORK_RATE, WORK_CUTOFF)
   const n = nextPow2(work.length)
   const re = new Float64Array(n)
@@ -336,8 +336,8 @@ export function bandLevelDb(segment, recRate) {
   re.set(work)
   fft(re, im)
   let p = 0
-  const kLo = Math.ceil((BAND[0] * n) / WORK_RATE)
-  const kHi = Math.floor((BAND[1] * n) / WORK_RATE)
+  const kLo = Math.ceil((band[0] * n) / WORK_RATE)
+  const kHi = Math.floor((band[1] * n) / WORK_RATE)
   for (let k = kLo; k <= kHi; k++) p += re[k] * re[k] + im[k] * im[k]
   return 10 * Math.log10((2 * p) / (n * Math.max(1, work.length)) + 1e-20)
 }
@@ -470,7 +470,7 @@ export function proposeDelays(members, { maxSpreadMs = 10 } = {}) {
  * @param expectedPos expected reference position at the window start (samples)
  * @param halfWidth search +- this many samples
  */
-export function locateAround(refWork, work, expectedPos, halfWidth) {
+export function locateAround(refWork, work, expectedPos, halfWidth, band = BAND) {
   const period = refWork.length
   const sliceLen = Math.min(period, 2 * halfWidth + work.length)
   const start = Math.round(expectedPos - halfWidth)
@@ -480,7 +480,7 @@ export function locateAround(refWork, work, expectedPos, halfWidth) {
     if (k < 0) k += period
     slice[i] = refWork[k]
   }
-  const corr = new Correlator(slice, WORK_RATE, work.length, { circular: false })
+  const corr = new Correlator(slice, WORK_RATE, work.length, { circular: false, band })
   const res = corr.locate(work)
   return { ...res, lag: (((start + res.lag) % period) + period) % period }
 }
@@ -490,12 +490,12 @@ export function locateAround(refWork, work, expectedPos, halfWidth) {
  * (or anywhere when expectedPos is null, which is slower).
  * @returns arrival of reference position 0 on the recording clock (ms, modulo the loop)
  */
-export function measureWindowAt(refWork, segment, recRate, startSec, expectedPos = null, halfWidth = 4 * WORK_RATE) {
-  const { work, clipFraction, gatedFraction } = conditionWindow(segment, recRate)
+export function measureWindowAt(refWork, segment, recRate, startSec, expectedPos = null, halfWidth = 4 * WORK_RATE, band = BAND) {
+  const { work, clipFraction, gatedFraction } = conditionWindow(segment, recRate, band)
   const res =
     expectedPos === null
-      ? new Correlator(refWork, WORK_RATE, work.length).locate(work)
-      : locateAround(refWork, work, expectedPos, halfWidth)
+      ? new Correlator(refWork, WORK_RATE, work.length, { band }).locate(work)
+      : locateAround(refWork, work, expectedPos, halfWidth, band)
   return {
     arrivalMs: (startSec - res.lag / WORK_RATE) * 1000,
     lag: res.lag,
