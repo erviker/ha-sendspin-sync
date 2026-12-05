@@ -21,12 +21,17 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .ma_client import MaClient, MaCommandError, MaError
-from .model import build_groups, player_index
+from .model import build_groups, player_index, sendspin_target
 
 _LOGGER = logging.getLogger(__name__)
 
 SIGNAL_PATH = "/api/sendspin_sync/signal/"
 DEFAULT_TIMEOUT_S = 20 * 60
+# Some Sendspin clients (7.x with PipeWire) apply volume and mute with a
+# read-modify-write of the sink; two commands milliseconds apart race and the
+# older volume wins. Space them out and always send the volume last.
+COMMAND_GAP_S = 0.3
+RESTORE_SETTLE_S = 0.8
 
 
 class SessionError(Exception):
@@ -84,6 +89,23 @@ def _item_uri(item: dict[str, Any]) -> str | None:
     return str(media["uri"]) if media.get("uri") else None
 
 
+def _volume_state(member: str, index: dict[str, dict[str, Any]]) -> tuple[int | None, bool | None]:
+    """Volume and mute to restore for a member.
+
+    Read them from the Sendspin protocol player when MA lists it: the client
+    reports to that player directly, while the wrapping universal player's
+    cached state can lag once its output protocol was cleared (seen after a
+    stopped session: unmuted on the device, still muted in MA).
+    """
+    player = index[member]
+    target = sendspin_target(player)
+    proto = index.get(target) if target and target != member else None
+    for source in (proto, player):
+        if source and source.get("volume_level") is not None:
+            return source.get("volume_level"), source.get("volume_muted")
+    return player.get("volume_level"), player.get("volume_muted")
+
+
 def _is_signal_item(item: dict[str, Any]) -> bool:
     return SIGNAL_PATH in json.dumps(item, default=str)
 
@@ -97,7 +119,11 @@ class SessionManager:
         signal_base_url: str,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         on_change: Callable[[], None] | None = None,
+        command_gap_s: float = COMMAND_GAP_S,
+        restore_settle_s: float = RESTORE_SETTLE_S,
     ) -> None:
+        self._gap = command_gap_s
+        self._settle = restore_settle_s
         self._client = client
         self._signal_base = signal_base_url.rstrip("/")
         self._timeout_s = timeout_s
@@ -138,9 +164,7 @@ class SessionManager:
             if not members:
                 raise SessionError("The group has no available members")
 
-            volumes = {
-                m: (index[m].get("volume_level"), index[m].get("volume_muted")) for m in members
-            }
+            volumes = {m: _volume_state(m, index) for m in members}
             queue = await self._snapshot_queue(group_id) if signal else None
             other_queues = await self._other_queues(members, index, group_id) if signal else []
             session = Session(
@@ -230,12 +254,13 @@ class SessionManager:
         mute by muting the whole system sink, and mute support varies, while
         every player has volume. Mute is only cleared here.
         """
-        await self._client.volume_set(member, self._audible_level(member, session))
-        session.muted_by_volume.discard(member)
         try:
             await self._client.volume_mute(member, False)
+            await asyncio.sleep(self._gap)
         except MaCommandError:
             pass
+        await self._client.volume_set(member, self._audible_level(member, session))
+        session.muted_by_volume.discard(member)
 
     async def _mute(self, member: str, session: Session) -> None:
         """Silence a member for solo: volume 0, mute only if volume fails."""
@@ -309,16 +334,30 @@ class SessionManager:
         if session.queue is not None:
             await attempt("stop test signal", self._client.queue_stop(gid))
 
-        for member, (level, muted) in session.volumes.items():
-            if level is not None:
-                await attempt(f"volume {member}", self._client.volume_set(member, level))
+        async def restore_member(member: str, level: int | None, muted: bool | None) -> None:
+            # mute first, volume last (see COMMAND_GAP_S)
             if muted is not None:
                 try:
                     await self._client.volume_mute(member, bool(muted))
+                    await asyncio.sleep(self._gap)
                 except MaCommandError:
                     pass  # player has no mute control; volume restore covers it
                 except MaError as err:
                     warnings.append(f"mute {member}: {err}")
+            if level is not None:
+                await attempt(f"volume {member}", self._client.volume_set(member, level))
+
+        await asyncio.gather(
+            *(restore_member(m, lv, mu) for m, (lv, mu) in session.volumes.items())
+        )
+        # repeat the volume once things settled, in case a client raced
+        await asyncio.sleep(self._settle)
+        for member, (level, _muted) in session.volumes.items():
+            if level is not None:
+                try:
+                    await self._client.volume_set(member, level)
+                except MaError:
+                    pass
 
         if session.queue is not None:
             await self._restore_queue(session.queue, attempt, warnings)

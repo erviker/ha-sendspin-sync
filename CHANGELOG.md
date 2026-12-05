@@ -11,3 +11,4 @@
 - Delay values are read with `config/players/get_value`; `get_entries` only returns definitions, so values always read as the default before.
 - A member whose two recordings disagree is not given a proposal.
 - A stopped test item that MA refuses to delete is removed by rebuilding the queue.
+- Volume and mute to restore are read from the Sendspin protocol player (the universal player's cached state can lag), mute is sent before volume with a short gap, and volume is re-sent once after restore (older clients race read-modify-write updates of the sink).

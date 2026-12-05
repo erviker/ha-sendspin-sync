@@ -18,7 +18,7 @@ async def env():
     await server.start_server()
     async with aiohttp.ClientSession() as session:
         client = MaClient(session, str(server.make_url("")), TOKEN)
-        yield fake, SessionManager(client, BASE)
+        yield fake, SessionManager(client, BASE, command_gap_s=0, restore_settle_s=0)
     await server.close()
 
 
@@ -144,3 +144,32 @@ async def test_restore_rebuilds_when_ma_ignores_delete(env):
     report = await mgr.stop()
     assert [i["name"] for i in fake.queues["syncgroup_one"]["items"]] == ["lib://a", "lib://b"]
     assert report["warnings"] == []
+
+
+async def test_volume_is_sent_after_mute(env):
+    fake, mgr = env
+    await mgr.start("syncgroup_one", None, 25)
+    order = [(c, a["player_id"]) for c, a in fake.calls if c.startswith("players/cmd/volume")]
+    kitchen = [c for c, pid in order if pid == "up_kitchen"]
+    assert kitchen[-1] == "players/cmd/volume_set"
+    fake.calls.clear()
+    await mgr.stop()
+    kitchen = [c for c, a in fake.calls if c.startswith("players/cmd/volume") and a["player_id"] == "up_kitchen"]
+    assert kitchen[0] == "players/cmd/volume_mute" and kitchen[-1] == "players/cmd/volume_set"
+
+
+async def test_snapshot_prefers_protocol_player_state(env):
+    fake, mgr = env
+    # universal player shows a stale "muted 77", the Sendspin player the truth
+    fake.player("up_kitchen").update(volume_level=77, volume_muted=True)
+    fake.players.append(
+        {"player_id": "ss_office", "provider": "sendspin", "type": "protocol", "name": "x",
+         "volume_level": 42, "volume_muted": False}
+    )
+    fake.player("ss_kitchen").update(volume_level=42, volume_muted=False)
+    session = await mgr.start("syncgroup_one", None, 25)
+    assert session.volumes["up_kitchen"] == (42, False)
+    assert session.volumes["up_office"] == (42, False)
+    await mgr.stop()
+    assert fake.player("up_kitchen")["volume_level"] == 42
+    assert fake.player("up_kitchen")["volume_muted"] is False
