@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -81,6 +82,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     websocket_api.async_register_command(hass, ws_measurements)
     websocket_api.async_register_command(hass, ws_save_measurement)
     websocket_api.async_register_command(hass, ws_delete_measurement)
+    websocket_api.async_register_command(hass, ws_log_attempt)
+    websocket_api.async_register_command(hass, ws_attempts)
     _register_services(hass)
     return True
 
@@ -273,6 +276,42 @@ async def ws_save_measurement(hass: HomeAssistant, connection: websocket_api.Act
     sessions = sessions[-MAX_SESSIONS:]
     await _store(hass).async_save({"sessions": sessions})
     connection.send_result(msg["id"], {"count": len(sessions)})
+
+
+ATTEMPTS_KEY = f"{DOMAIN}.attempts"
+MAX_ATTEMPTS = 30
+
+
+def _attempt_store(hass: HomeAssistant) -> Store:
+    if (store := hass.data.get(ATTEMPTS_KEY)) is None:
+        store = hass.data[ATTEMPTS_KEY] = Store(hass, 1, ATTEMPTS_KEY)
+    return store
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "sendspin_sync/log_attempt", vol.Required("attempt"): dict}
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_log_attempt(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Keep the last calibration attempts (per-window statistics) for troubleshooting."""
+    attempt = msg["attempt"]
+    if len(json.dumps(attempt, default=str)) > 400_000:
+        connection.send_error(msg["id"], "too_large", "attempt log too large")
+        return
+    store = _attempt_store(hass)
+    data = await store.async_load() or {}
+    attempts = (list(data.get("attempts", [])) + [attempt])[-MAX_ATTEMPTS:]
+    await store.async_save({"attempts": attempts})
+    connection.send_result(msg["id"], {"count": len(attempts)})
+
+
+@websocket_api.websocket_command({vol.Required("type"): "sendspin_sync/attempts"})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_attempts(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    data = await _attempt_store(hass).async_load() or {}
+    connection.send_result(msg["id"], {"attempts": data.get("attempts", [])})
 
 
 @websocket_api.websocket_command(

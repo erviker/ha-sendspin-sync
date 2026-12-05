@@ -50,6 +50,7 @@ const STRINGS = {
     wiz_need_two: 'Pick at least two speakers. To re-measure one speaker, also pick one that was measured before.',
     wiz_long: 'Longer measurement (noisy rooms)',
     wiz_sound: 'Test sound',
+    session_gone: 'The calibration session ended on the server (closed in another window or timed out). Start again.',
     snd_musical: 'Musical (soft notes)',
     snd_soft: 'Soft (like rain)',
     snd_noise: 'Precise (noise, fastest)',
@@ -128,6 +129,7 @@ const STRINGS = {
     wiz_need_two: 'Velg minst to høyttalere. For å måle én høyttaler på nytt, velg også én som er målt før.',
     wiz_long: 'Lengre måling (støyende rom)',
     wiz_sound: 'Testlyd',
+    session_gone: 'Kalibreringsøkten ble avsluttet på serveren (lukket i et annet vindu eller tidsavbrudd). Start på nytt.',
     snd_musical: 'Musikalsk (myke toner)',
     snd_soft: 'Myk (som regn)',
     snd_noise: 'Presis (støy, raskest)',
@@ -318,6 +320,8 @@ class SendspinSyncCard extends HTMLElement {
   }
 
   connectedCallback() {
+    clearInterval(this._poll)
+    clearTimeout(this._detachTimer)
     this._poll = setInterval(() => {
       if (!document.hidden && !this._busy && !this._wiz) this._refresh(false)
     }, 10000)
@@ -325,7 +329,16 @@ class SendspinSyncCard extends HTMLElement {
 
   disconnectedCallback() {
     clearInterval(this._poll)
-    if (this._wiz) this._wizAbort(null)
+    // Lovelace moves card elements in the DOM when it re-lays out a view
+    // (rotation, column changes). Only stop a running calibration if the card
+    // stays detached; a closed page is also covered by the server-side
+    // keepalive timeout.
+    if (this._wiz) {
+      clearTimeout(this._detachTimer)
+      this._detachTimer = setTimeout(() => {
+        if (!this.isConnected && this._wiz) this._wizAbort(null, 'detached')
+      }, 15000)
+    }
   }
 
   t(key, ...args) {
@@ -376,8 +389,8 @@ class SendspinSyncCard extends HTMLElement {
     const row = this.shadowRoot.querySelector(`[data-row="${CSS.escape(m.player_id)}"]`)
     if (row) {
       row.querySelector('.value').textContent = `${v} ms`
-      const slider = row.querySelector('input[type=range]')
-      if (slider && this.shadowRoot.activeElement !== slider) slider.value = String(Math.min(v, 1000))
+      const input = row.querySelector('input[type=number]')
+      if (input && this.shadowRoot.activeElement !== input) input.value = String(v)
     }
     clearTimeout(this._timers[m.entity_id])
     this._timers[m.entity_id] = setTimeout(async () => {
@@ -433,6 +446,7 @@ class SendspinSyncCard extends HTMLElement {
     if (!info) return this._flash(`${this.t('error')}: no signal ${sound}`)
     const wiz = (this._wiz = {
       signal: sound,
+      log: [],
       band: info.band,
       windowSec: info.window,
       group,
@@ -535,6 +549,11 @@ class SendspinSyncCard extends HTMLElement {
         )
         const reason = rejectReason(res)
         per.lastSnr = Math.round(res.bandDb - wiz.floorDb)
+        wiz.log.push({
+          speaker: m.name, check: !!wiz.checking, t: +t.toFixed(2), arrival_ms: +res.arrivalMs.toFixed(2),
+          pnr: +res.pnr.toFixed(1), psr: +res.psr.toFixed(2), snr_db: per.lastSnr,
+          gated: +res.gatedFraction.toFixed(2), clip: +res.clipFraction.toFixed(4), reason
+        })
         if (reason) {
           per.rejected[reason] = (per.rejected[reason] || 0) + 1
           if (!wiz.anchor) wiz.misses = (wiz.misses || 0) + 1
@@ -553,7 +572,8 @@ class SendspinSyncCard extends HTMLElement {
         await sleep(0)
       }
     } catch (err) {
-      await this._wizAbort(err.message || String(err))
+      const msg = err.message || String(err)
+      await this._wizAbort(/No calibration session/.test(msg) ? this.t('session_gone') : msg, msg)
       return
     }
     wiz.phase = 'measured'
@@ -666,6 +686,16 @@ class SendspinSyncCard extends HTMLElement {
     const main = Object.entries(comp).sort((a, b) => b[1] - a[1])[0]?.[0]
     const linked = ids.filter((id) => String(solved.component[id]) === main)
     const proposal = blocked ? {} : proposeFromLatencies(solved.latencyMs, linked)
+    this._logAttempt(wiz, {
+      outcome: blocked ? 'blocked' : 'finished',
+      reason: blocked,
+      drift_ppm: fit.ratePpm,
+      residual_ms: fit.residualMs,
+      checked,
+      check_diff_ms: wiz.checkDiffMs ?? null,
+      quality,
+      proposal
+    })
     this._summary = {
       blocked,
       group: wiz.group,
@@ -698,12 +728,31 @@ class SendspinSyncCard extends HTMLElement {
     return report
   }
 
-  async _wizAbort(message) {
+  async _wizAbort(message, reason = null) {
+    const wiz = this._wiz
     await this._wizStop()
+    if (wiz) this._logAttempt(wiz, { outcome: 'aborted', reason: reason || message || 'cancelled' })
     this._wiz = null
     this._busy = false
     this._message = message
     await this._refresh(true)
+  }
+
+  /** Store what happened in this calibration (per-window statistics) for troubleshooting. */
+  _logAttempt(wiz, extra) {
+    if (!wiz?.log) return
+    const attempt = {
+      ts: Date.now() / 1000,
+      version: new URL(import.meta.url).search,
+      signal: wiz.signal,
+      group_id: wiz.group?.group_id,
+      volume: this._volume,
+      floor_db: wiz.floorDb ?? null,
+      user_agent: navigator.userAgent.slice(0, 160),
+      windows: wiz.log.slice(-300),
+      ...extra
+    }
+    this._hass.callWS({ type: 'sendspin_sync/log_attempt', attempt }).catch(() => {})
   }
 
   async _applySummary() {
@@ -773,9 +822,11 @@ class SendspinSyncCard extends HTMLElement {
              <button data-act="start" class="primary" ${this._busy ? 'disabled' : ''}>${esc(this.t('start'))}</button>
            </div>`
     return `
-      <h3>${esc(this.t('manual'))}</h3>
-      <p class="help">${esc(this.t('manual_help'))}</p>
-      ${rows}
+      <details ${this._manualOpen ? 'open' : ''} data-act="manual-toggle">
+        <summary><h3>${esc(this.t('manual'))}</h3></summary>
+        <p class="help">${esc(this.t('manual_help'))}</p>
+        ${rows}
+      </details>
       <h3>${esc(this.t('session'))}</h3>
       <p class="help">${esc(this.t('session_help'))}</p>
       ${sessionBlock}`
@@ -795,7 +846,7 @@ class SendspinSyncCard extends HTMLElement {
       <div class="head"><b>${esc(m.name)}</b><span class="value">${v} ms</span>${soloBtn}</div>
       <div class="row">
         ${[-10, -1, 1, 10].map((s) => `<button data-act="step" data-id="${esc(m.player_id)}" data-step="${s}">${s > 0 ? '+' : ''}${s}</button>`).join('')}
-        <input type="range" min="0" max="1000" step="1" value="${Math.min(v, 1000)}" data-act="slider" data-id="${esc(m.player_id)}">
+        <input type="number" inputmode="numeric" min="0" max="5000" step="1" value="${v}" data-act="delay-input" data-id="${esc(m.player_id)}">
       </div></div>`
   }
 
@@ -940,14 +991,16 @@ class SendspinSyncCard extends HTMLElement {
           const m = member(el.dataset.id)
           if (m) this._setDelay(m, this._delayOf(m) + Number(el.dataset.step))
         })
-      else if (act === 'slider') {
-        on('pointerdown', () => (this._interacting = true))
-        on('input', () => {
+      else if (act === 'delay-input') {
+        // only on commit (enter/blur), never while scrolling past it
+        on('focus', () => (this._interacting = true))
+        on('change', () => {
           const m = member(el.dataset.id)
-          if (m) this._setDelay(m, Number(el.value))
+          if (m && el.value !== '' && !isNaN(Number(el.value))) this._setDelay(m, Number(el.value))
         })
-        on('change', () => (this._interacting = false))
-      } else if (act === 'wiz-start') on('click', () => this._wizStart())
+        on('blur', () => (this._interacting = false))
+      } else if (act === 'manual-toggle') on('toggle', () => (this._manualOpen = el.open))
+      else if (act === 'wiz-start') on('click', () => this._wizStart())
       else if (act === 'wiz-measure') on('click', () => this._wizMeasure(false))
       else if (act === 'wiz-again') on('click', () => this._wizMeasure(true))
       else if (act === 'wiz-next') on('click', () => this._wizNext())
@@ -979,6 +1032,9 @@ const STYLE = `
   .member .head b { flex: 1; }
   .value { font-variant-numeric: tabular-nums; }
   input[type=range] { flex: 1; min-width: 120px; }
+  input[type=number] { width: 6em; font: inherit; padding: 6px; border-radius: 8px; border: 1px solid var(--divider-color); background: var(--card-background-color); color: var(--primary-text-color); }
+  details summary { cursor: pointer; }
+  details summary h3 { display: inline; }
   table { width: 100%; border-collapse: collapse; font-size: 0.9em; }
   th, td { text-align: left; padding: 4px; border-bottom: 1px solid var(--divider-color); }
   .steps { margin: 0; padding-left: 20px; }

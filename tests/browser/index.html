@@ -62,6 +62,11 @@ try {
   await sleep(500)
   await card._wizStart()
   if (!card._wiz) throw new Error('wizard did not start: ' + card._message)
+  if (new URLSearchParams(location.search).get('move')) {
+    // Lovelace re-layouts (masonry columns, rotation) move card elements in the DOM
+    const holder = document.createElement('div'); document.body.appendChild(holder); holder.appendChild(card)
+    await sleep(3000)
+  }
   await card._wizMeasure(false)
   const qa = card._wiz?.per?.pA?.agg
   await card._wizNext()
@@ -72,8 +77,9 @@ try {
   const qc = card._wiz?.check && aggregateQ(card._wiz.check.windows)
   const tPrep = window.__tPrep
   window.__dbg = { A: card._wiz.per.pA.windows.map(w => [w.tSec.toFixed(2), w.arrivalMs.toFixed(2)]), B: card._wiz.per.pB.windows.map(w => [w.tSec.toFixed(2), w.arrivalMs.toFixed(2)]), C: card._wiz.check.windows.map(w => [w.tSec.toFixed(2), w.arrivalMs.toFixed(2)]) }
+  window.__stopsBeforeFinish = calls.filter(c => c[2] === 'stop_session').length
   await card._wizFinish()
-  report({ dbg: window.__dbg, errors: __errors, message: card._message, qa: qa && qa.quality, qb: qb && qb.quality, qc, blocked: card._summary && card._summary.blocked, summary: card._summary && { proposal: card._summary.proposal, quality: card._summary.quality, drift: card._summary.driftPpm }, saved: sessions, text: card.shadowRoot.querySelector('.card-content')?.textContent.replace(/\s+/g, ' ').slice(0, 900), calls })
+  report({ stopsBeforeFinish: window.__stopsBeforeFinish, dbg: window.__dbg, errors: __errors, message: card._message, qa: qa && qa.quality, qb: qb && qb.quality, qc, blocked: card._summary && card._summary.blocked, summary: card._summary && { proposal: card._summary.proposal, quality: card._summary.quality, drift: card._summary.driftPpm }, saved: sessions, text: card.shadowRoot.querySelector('.card-content')?.textContent.replace(/\s+/g, ' ').slice(0, 900), calls })
 } catch (e) { report({ errors: [...__errors, String(e.stack || e)], message: card._message }) }
 </script>
 <img src="/wait">

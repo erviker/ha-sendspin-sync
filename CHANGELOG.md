@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1
+
+- Fix: a running calibration was stopped when Lovelace moved the card in the page (re-layout on rotation or column changes, common on phones). The card now only stops it if it stays detached for 15 s; a closed page is still covered by the server-side timeout.
+- Fix: the manual delay slider could be changed by accident while scrolling on a phone. Manual adjustment is now collapsed by default and uses a number field (applied on enter/blur) and ±1/±10 buttons.
+- Clear message when the calibration session ended on the server.
+- Every calibration attempt (finished, blocked or aborted) stores per-window statistics (`.storage/sendspin_sync.attempts`, last 30; WebSocket `sendspin_sync/attempts`) for troubleshooting.
+
 ## 0.3.0
 
 - First version.

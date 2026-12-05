@@ -169,6 +169,9 @@ async def main() -> int:
         check("noise" in _SIGNAL_CACHE, "noise signal cached with content tag")
         await _store(hass).async_save({"sessions": [{"id": "s1", "ts": 1.0, "results": []}]})
         check([x["id"] for x in await _load_sessions(hass)] == ["s1"], "measurement store round trip")
+        from custom_components.sendspin_sync import _attempt_store
+        await _attempt_store(hass).async_save({"attempts": [{"outcome": "aborted", "windows": []}]})
+        check((await _attempt_store(hass).async_load())["attempts"][0]["outcome"] == "aborted", "attempt log store")
         r = await hass.services.async_call("sendspin_sync", "stop_session", {}, blocking=True, return_response=True)
         check(r["warnings"] == [], f"restore {r}")
         q = fake.queues["syncgroup_one"]
