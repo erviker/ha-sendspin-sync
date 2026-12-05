@@ -231,6 +231,14 @@ little energy in the signal band, which is why it is still measured at -30 dB.
 Only one session runs at a time. An idle session is restored automatically after
 20 minutes, and on integration unload or Home Assistant shutdown.
 
+### Upgrading Sendspin clients
+
+Sendspin 9 derives the client id from a new key pair, so Music Assistant sees an
+upgraded client as a new player. Add the new player to your sync groups in place of
+the old one, remove the old player in Music Assistant, then delete the old device on
+its Home Assistant device page and rename the new entities to the old entity ids if
+automations refer to them.
+
 ### Restore limits
 
 - The signal is played with repeat set to *one*, so the group never continues into your

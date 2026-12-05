@@ -19,4 +19,4 @@
 - Offline test suites: noise robustness sweep and walk simulation.
 - Calibration safety checks (final-check consistency, drift limit, fit residual, walk longer than the signal), widening search before the first lock, keepalive and stop when the card closes, `start_session` can start with only one member audible (`solo`), 3 minute idle timeout for the noise signal.
 - Polyphase resampler (about 20x faster reference preparation on the phone).
-
+- Devices of Sendspin players that Music Assistant no longer knows (for example after a Sendspin 9 upgrade, which changes the client identity) can be deleted from the device page.

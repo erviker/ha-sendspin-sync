@@ -19,6 +19,7 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.network import NoURLAvailableError, get_url
@@ -116,6 +117,18 @@ def signal_base_url(hass: HomeAssistant, entry: ConfigEntry) -> str:
 
 async def _options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
     await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, entry: SendspinSyncConfigEntry, device: dr.DeviceEntry
+) -> bool:
+    """Allow deleting a device whose Sendspin player Music Assistant no longer knows.
+
+    Sendspin 9 clients get a new identity, so after an upgrade the old player
+    stays behind as an unavailable device until the user removes it.
+    """
+    known = {p.target_id for p in entry.runtime_data.coordinator.data.players.values()}
+    return not any(domain == DOMAIN and ident in known for domain, ident in device.identifiers)
 
 
 async def _safe_stop(sessions: SessionManager) -> None:

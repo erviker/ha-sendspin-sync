@@ -144,6 +144,15 @@ async def main() -> int:
         entry = hass.config_entries.async_entries("sendspin_sync")[0]
         check(entry.data["token"] == manual and entry.state.value == "loaded", "manual token stored and loaded")
 
+        # --- stale device removal --------------------------------------------
+        from homeassistant.helpers import device_registry as dr
+        from custom_components.sendspin_sync import async_remove_config_entry_device
+        devreg = dr.async_get(hass)
+        gone = devreg.async_get_or_create(config_entry_id=entry.entry_id, identifiers={("sendspin_sync", "gone-player")})
+        live = devreg.async_get_device_by_identifier(("sendspin_sync", "ss_kitchen"), entry.entry_id)
+        check(await async_remove_config_entry_device(hass, entry, gone) is True, "stale device removable")
+        check(live is not None and await async_remove_config_entry_device(hass, entry, live) is False, "live device protected")
+
         # --- services, signal and card ----------------------------------------
         fake.add_queue("syncgroup_one", ["lib://a", "lib://b"], current=0, state="playing", elapsed=12)
         await hass.services.async_call("sendspin_sync", "start_session",
