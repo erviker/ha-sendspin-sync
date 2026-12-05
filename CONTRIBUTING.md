@@ -1,7 +1,7 @@
 # Contributing / development
 
-Production Home Assistant is never used for development. Everything below runs
-on your own machine.
+Never develop against a Home Assistant you rely on. Everything below runs on
+your own machine.
 
 ## Dev loop
 
@@ -14,7 +14,7 @@ make dev-logs
 make dev-down       # stop; make dev-reset also deletes .dev/
 ```
 
-`make dev` starts the Home Assistant version production runs (`HA_VERSION`, default
+`make dev` starts a pinned Home Assistant version (`HA_VERSION`, default
 2026.11.3) with its config in `.dev/ha-config` (gitignored) and
 `custom_components/sendspin_sync` bind-mounted read-only from the repo. The first
 start onboards a `dev` user, connects the integration to the fake Music Assistant
@@ -52,17 +52,14 @@ node tests/js/signal-compare.mjs   # prints the signal comparison table
 
 ## Releases
 
-Production only gets tagged releases, installed once, with one restart, at night
-(unless the owner asks otherwise). Never copy files into a production
-`custom_components` by hand.
-
 1. Bump `version` in `custom_components/sendspin_sync/manifest.json` and `VERSION`
    in `const.py`, update `CHANGELOG.md`.
-2. `make test`, then commit and tag: `git tag v0.2.0 && git push origin main v0.2.0`.
-3. Install:
-   - from GitHub (once published): HACS > Custom repositories > this repo, then
-     update the integration in HACS and restart once;
-   - until then (HACS cannot install from other git hosts):
-     `HA_HOST=root@<ha-host> HA_SSH_PORT=22222 HA_SSH_KEY=<key> scripts/release-prod.sh v0.2.0`
-     copies the tag next to the live copy, swaps it in and runs the config check;
-     add `--restart` for the single restart, at night.
+2. `make test`, then commit, tag and push: `git tag -a vX.Y.Z -m vX.Y.Z && git push origin main vX.Y.Z`.
+3. Create a GitHub release for the tag with the CHANGELOG notes. HACS offers the
+   release as an update; install it and restart Home Assistant once.
+
+Without HACS, on a Home Assistant OS host with SSH access:
+`HA_HOST=root@homeassistant.local scripts/release-prod.sh vX.Y.Z` copies the tag
+next to the live copy, swaps it in and runs the config check (optional:
+`HA_SSH_PORT`, `HA_SSH_KEY`, `HA_CONFIG_DIR`); add `--restart` for the single
+restart. Do not copy files into a live `custom_components` folder by hand.

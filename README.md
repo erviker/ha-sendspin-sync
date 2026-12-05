@@ -24,11 +24,11 @@ All volumes, mute states and the group queue are saved before a session and rest
 ## Requirements
 
 - Home Assistant 2025.1 or newer (tested on 2026.11).
-- A Music Assistant server with the Sendspin provider and HTTP API tokens.
-  Tested with Music Assistant **2.10.15**. The delay setting only exists on
-  Music Assistant versions whose Sendspin provider offers `sendspin_static_delay`,
-  and only for Sendspin clients that announce output-delay support. On older
-  servers or clients the entity stays *unavailable* and the card says why.
+- **Music Assistant 2.10.15 or newer** with the Sendspin provider (older versions
+  are untested). The delay setting only exists on Music Assistant versions whose
+  Sendspin provider offers `sendspin_static_delay`, and only for Sendspin clients
+  that announce output-delay support. On older servers or clients the entity stays
+  *unavailable* and the card says why.
 - A Music Assistant **administrator** user (changing a player setting needs admin
   rights). The setup logs in and creates the token for you.
 - For the microphone measurement: Home Assistant opened over **HTTPS** (or the
@@ -38,11 +38,21 @@ All volumes, mute states and the group queue are saved before a session and rest
 
 ## Installation
 
+Before you install, check the [requirements](#requirements): Home Assistant
+2025.1+, **Music Assistant 2.10.15 or newer** with the Sendspin provider, and a
+Music Assistant **administrator** account for the setup (the integration changes
+player settings, which needs admin rights).
+
 ### HACS (custom repository)
 
-1. HACS > three dots > *Custom repositories*.
-2. Repository `https://github.com/erviker/ha-sendspin-sync`, type *Integration*.
-3. Install **Sendspin Sync** and restart Home Assistant.
+Sendspin Sync is not in the HACS default list yet. Add it as a custom repository:
+
+1. In Home Assistant open **HACS**, then the three dots (top right) > *Custom repositories*.
+2. Repository `https://github.com/erviker/ha-sendspin-sync`, type *Integration*, *Add*.
+3. Search for **Sendspin Sync** in HACS, *Download*, and restart Home Assistant.
+4. Add the integration (see [Configuration](#configuration)).
+
+Updates then show up in HACS like any other integration.
 
 ### Manual
 

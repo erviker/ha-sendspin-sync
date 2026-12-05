@@ -39,14 +39,14 @@ let started = false
 // --- fake hass
 const calls = []
 const members = [
-  { player_id: 'pA', target_id: 'tA', name: 'Kjøkken', sendspin: true, available: true, delay_supported: true, delay_ms: 0, delay_status: 'ok', entity_id: 'number.a', other_groups: [] },
-  { player_id: 'pB', target_id: 'tB', name: 'Kontor', sendspin: true, available: true, delay_supported: true, delay_ms: 0, delay_status: 'ok', entity_id: 'number.b', other_groups: [] }]
+  { player_id: 'pA', target_id: 'tA', name: 'Kitchen', sendspin: true, available: true, delay_supported: true, delay_ms: 0, delay_status: 'ok', entity_id: 'number.a', other_groups: [] },
+  { player_id: 'pB', target_id: 'tB', name: 'Office', sendspin: true, available: true, delay_supported: true, delay_ms: 0, delay_status: 'ok', entity_id: 'number.b', other_groups: [] }]
 let sessions = []
 const hass = {
   language: 'nb', states: { 'number.a': { state: '0' }, 'number.b': { state: '0' } },
   callWS: async (msg) => {
     calls.push(['ws', msg.type, msg.service || ''])
-    if (msg.type === 'sendspin_sync/state') return { configured: true, groups: [{ group_id: 'g', name: 'Oppe', members }], session: null, signals: { [SIGNAL]: { url: '/signal.wav', ...INFO } }, default_signal: SIGNAL }
+    if (msg.type === 'sendspin_sync/state') return { configured: true, groups: [{ group_id: 'g', name: 'Upstairs', members }], session: null, signals: { [SIGNAL]: { url: '/signal.wav', ...INFO } }, default_signal: SIGNAL }
     if (msg.type === 'sendspin_sync/measurements') return { sessions }
     if (msg.type === 'sendspin_sync/save_measurement') { sessions.push(msg.session); return { count: sessions.length } }
     if (msg.type === 'call_service') return { response: { restored: true, warnings: [] } }
