@@ -12,9 +12,10 @@ Verified against Music Assistant 2.10.15 (``controllers/webserver``):
   ``is_long_lived`` false, sliding 30 day expiry).
 - ``return_url`` validation (``helpers/redirect_validation.py``): same origin as
   MA, localhost, private IPs, MA's own base/external URL and
-  ``homeassistant.local`` are *trusted*. Anything else is *external*: the
-  password login rejects it ("Invalid return_url"), OAuth providers show a
-  consent page first.
+  ``http(s)://homeassistant.local/`` (no port) are *trusted*. Anything else is
+  *external*: the password login rejects it (HTTP 400 "Invalid return_url",
+  which MA's login page shows as "Network error"), OAuth providers show a
+  consent page first and then redirect (``oauth_callback.html``).
 - ``auth/token/create`` (any authenticated user) creates a long-lived token
   (1 year, no renewal); ``auth/token/revoke`` deletes a token by id (the JWT
   ``jti``); ``auth/tokens`` lists the user's tokens.
@@ -121,16 +122,25 @@ async def exchange_code(
     claims = jwt_claims(code)
     login_client = MaClient(session, api_url, code)
     me = await login_client.command("auth/me")  # raises MaAuthError on a bad code
-    role = (me or {}).get("role") or claims.get("role")
-    if role != "admin":
-        raise NotAdminError(f"user role is {role!r}")
-
-    if claims.get("is_long_lived"):
-        token = code
-    else:
-        token = await login_client.command("auth/token/create", name=token_name)
-        if not isinstance(token, str) or not token:
-            raise MaError("auth/token/create returned no token")
+    try:
+        # UserRole.ADMIN in music_assistant_models; custom roles are plain strings
+        role = (me or {}).get("role") or claims.get("role")
+        if role != "admin":
+            raise NotAdminError(f"user role is {role!r}")
+        if claims.get("is_long_lived"):
+            token = code
+        else:
+            token = await login_client.command("auth/token/create", name=token_name)
+            if not isinstance(token, str) or not token:
+                raise MaError("auth/token/create returned no token")
+    except MaError:
+        # do not leave the login session behind when the setup fails
+        if not claims.get("is_long_lived") and claims.get("jti"):
+            try:
+                await login_client.command("auth/token/revoke", token_id=claims["jti"])
+            except MaError:
+                pass
+        raise
 
     client = MaClient(session, api_url, token)
     new_id = jwt_claims(token).get("jti")

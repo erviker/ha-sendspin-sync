@@ -78,20 +78,34 @@ def suggested_url(hass: HomeAssistant) -> str:
     return DEFAULT_URL
 
 
-def suggested_ha_url(hass: HomeAssistant) -> str:
+def suggested_ha_url(hass: HomeAssistant, info: Mapping[str, Any]) -> str:
     """Home Assistant URL the browser returns to after the MA login.
 
-    Prefer HA's local address: the browser must reach MA's login page anyway,
-    and MA trusts private addresses for every login method. Fall back to the
-    address the browser is using right now.
+    The browser must reach MA's login page anyway, and MA trusts private
+    addresses for every login method, so prefer the first candidate MA trusts:
+    the configured internal URL, HA's local IP address, the address the
+    browser is using now. Otherwise the first candidate.
     """
+    candidates: list[str] = []
     try:
-        return get_url(hass, allow_external=False, allow_cloud=False, prefer_external=False)
+        candidates.append(
+            get_url(hass, allow_external=False, allow_cloud=False, prefer_external=False)
+        )
     except NoURLAvailableError:
         pass
+    api = hass.config.api
+    if api is not None and api.local_ip:
+        candidates.append(f"{'https' if api.use_ssl else 'http'}://{api.local_ip}:{api.port}")
     if (request := current_request.get()) is not None:
-        return str(request.url.origin())
-    return "http://homeassistant.local:8123"
+        candidates.append(str(request.url.origin()))
+    candidates = list(dict.fromkeys(c.rstrip("/") for c in candidates))
+    for candidate in candidates:
+        category = redirect_category(
+            callback_url(candidate, "x"), info.get("base_url"), info.get("external_url")
+        )
+        if category == "trusted":
+            return candidate
+    return candidates[0] if candidates else "http://homeassistant.local:8123"
 
 
 async def validate(hass: HomeAssistant, url: str, token: str) -> str | None:
@@ -123,8 +137,9 @@ class MaLoginCallbackView(HomeAssistantView):
         hass: HomeAssistant = request.app["hass"]
         state = request.query.get("state", "")
         code = request.query.get("code", "")
-        flow_id = hass.data.get(PENDING_KEY, {}).pop(state, None) if state else None
-        if flow_id is None or not code:
+        pending = hass.data.get(PENDING_KEY, {})
+        flow_id = pending.pop(state, None) if state and code else None
+        if flow_id is None:
             return web.Response(
                 status=400,
                 content_type="text/html",
@@ -234,7 +249,9 @@ class SendspinSyncConfigFlow(ConfigFlow, domain=DOMAIN):
             data_schema=vol.Schema(
                 {
                     vol.Required(CONF_MA_BROWSER_URL, default=ma_default): str,
-                    vol.Required(CONF_HA_URL, default=suggested_ha_url(self.hass)): str,
+                    vol.Required(
+                        CONF_HA_URL, default=suggested_ha_url(self.hass, self._info)
+                    ): str,
                 }
             ),
             errors=errors,

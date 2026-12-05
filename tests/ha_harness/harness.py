@@ -132,6 +132,18 @@ async def main() -> int:
         entry = hass.config_entries.async_entries("sendspin_sync")[0]
         check(entry.data["token"] in fake.tokens and entry.state.value == "loaded", "reloaded with new token")
 
+        # --- reconfigure with a manual token --------------------------------------
+        f = await flows.async_init("sendspin_sync", context={"source": "reconfigure", "entry_id": entry.entry_id})
+        check(f["type"] == "form" and f["step_id"] == "user", "reconfigure form")
+        f = await flows.async_configure(f["flow_id"], {"url": MA_URL})
+        f = await flows.async_configure(f["flow_id"], {"next_step_id": "manual"})
+        manual = fake.add_token("admin", True, "manual-2")
+        f = await flows.async_configure(f["flow_id"], {"token": manual})
+        check(f["type"] == "abort" and f["reason"] == "reconfigure_successful", f"reconfigure {f.get('reason')}")
+        await hass.async_block_till_done()
+        entry = hass.config_entries.async_entries("sendspin_sync")[0]
+        check(entry.data["token"] == manual and entry.state.value == "loaded", "manual token stored and loaded")
+
         # --- services, signal and card ----------------------------------------
         fake.add_queue("syncgroup_one", ["lib://a", "lib://b"], current=0, state="playing", elapsed=12)
         await hass.services.async_call("sendspin_sync", "start_session",

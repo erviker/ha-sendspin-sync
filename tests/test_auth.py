@@ -86,6 +86,7 @@ async def test_exchange_rejects_non_admin(ma):
     with pytest.raises(NotAdminError):
         await exchange_code(session, url, code)
     assert not any(c == "auth/token/create" for c, _ in fake.calls)
+    assert code not in fake.tokens  # login session revoked on failure
 
 
 async def test_exchange_rejects_unknown_code(ma):

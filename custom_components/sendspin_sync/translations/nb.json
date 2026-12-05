@@ -21,7 +21,7 @@
       },
       "login": {
         "title": "Logg inn med Music Assistant",
-        "description": "Nettleseren åpner innloggingssiden til Music Assistant (server {version}). Logg inn med Music Assistant-brukeren din eller med Home Assistant. Etterpå sender Music Assistant deg tilbake til Home Assistant, og et langtidsgyldig token lages automatisk (gyldig i ett år).\n\nBegge adressene må virke i **denne nettleseren**. Hvis Home Assistant-adressen ikke er en lokal adresse, tillater Music Assistant bare innlogging med Home Assistant og ber deg bekrefte videresendingen; innlogging med brukernavn og passord feiler da med «Invalid return_url».",
+        "description": "Nettleseren åpner innloggingssiden til Music Assistant (server {version}). Logg inn med Music Assistant-brukeren din eller med Home Assistant. Etterpå sender Music Assistant deg tilbake til Home Assistant, og et langtidsgyldig token lages automatisk (gyldig i ett år).\n\nBegge adressene må virke i **denne nettleseren**. Hvis Home Assistant-adressen ikke er en lokal adresse, tillater Music Assistant bare innlogging med Home Assistant og ber deg bekrefte videresendingen; innlogging med brukernavn og passord feiler da (Music Assistant viser «Network error»).",
         "data": {
           "ma_browser_url": "Music Assistant-adresse i nettleseren",
           "ha_url": "Home Assistant-adresse i nettleseren"

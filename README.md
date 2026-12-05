@@ -76,11 +76,15 @@ Copy `custom_components/sendspin_sync` into your Home Assistant
 The user must be a Music Assistant **administrator**.
 
 Music Assistant only sends the login result to addresses it trusts: private IP
-addresses, `localhost`, `homeassistant.local`, and its own base or external URL.
-For any other Home Assistant address (for example a public HTTPS name):
+addresses, `localhost`, `http(s)://homeassistant.local/` without a port, and its own
+base or external URL. The default Home Assistant address is the first of these
+candidates that Music Assistant trusts: the internal URL, the local IP address, the
+address you are using. For any other address (for example a public HTTPS name, or
+`homeassistant.local:8123`):
 
 - the *Home Assistant* login shows a consent page before redirecting;
-- the username/password login refuses with "Invalid return_url".
+- the username/password login is refused (Music Assistant's login page shows
+  "Network error").
 
 Use a local Home Assistant address in step 1, or set Music Assistant's external URL, in
 that case. In the companion app the login page opens in a browser window; the same
