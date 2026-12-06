@@ -57,6 +57,7 @@
     "error": {
       "invalid_auth": "Music Assistant rejected the token.",
       "cannot_connect": "Could not reach Music Assistant at that URL.",
+      "redirect": "Music Assistant answered with a redirect to {location}. Enter that address (the token is never sent to a redirect target).",
       "login_failed": "The Music Assistant login did not complete. Try again.",
       "not_admin": "The Music Assistant user must be an administrator to change player settings.",
       "unknown": "Unexpected response from Music Assistant (see the log)."

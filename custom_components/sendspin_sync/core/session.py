@@ -522,8 +522,9 @@ class SessionManager:
         originals_present = all(i in ids_now for i in snap.item_ids)
         rebuilt = False
         if snap.item_ids and not originals_present:
-            # MA cleared the (ended) queue to play the signal
-            if self._only_signal_items(items) and snap.exact:
+            # MA cleared the (ended) queue to play the signal; a queue that had
+            # not ended was emptied or edited by someone else: keep that
+            if snap.ended and self._only_signal_items(items) and snap.exact:
                 warnings.append("MA cleared the finished queue; it was rebuilt (playback position lost)")
                 rebuilt = await self._rebuild(gid, snap, attempt)
             else:

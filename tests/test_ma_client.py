@@ -130,24 +130,32 @@ def _app(handler):
 
 
 async def test_redirect_loop_never_leaks_token(redirect_servers):
+    from core.ma_client import MaRedirectError
+
     looping, crossing, seen = redirect_servers
     async with aiohttp.ClientSession() as session:
         for srv in (looping, crossing):
             client = MaClient(session, str(srv.make_url("")), SECRET)
-            with pytest.raises(MaCommandError) as err:
+            with pytest.raises(MaRedirectError) as err:
                 await client.players()
+            assert isinstance(err.value, MaCommandError)
             assert 300 <= err.value.status < 400
             assert SECRET not in _all_text(err.value)
+            # the target's origin is reported, so the user can fix the URL
+            assert err.value.location.startswith("http://127.0.0.1:")
+            assert "/api" not in err.value.location
     assert seen == []  # the redirect target never got the token
 
 
 async def test_server_info_does_not_follow_redirects(redirect_servers):
     from core.auth import server_info
 
+    from core.ma_client import MaRedirectError
+
     looping, crossing, seen = redirect_servers
     async with aiohttp.ClientSession() as session:
         for srv in (looping, crossing):
-            with pytest.raises(MaConnectionError):
+            with pytest.raises(MaRedirectError):
                 await server_info(session, str(srv.make_url("")))
     assert seen == []
 

@@ -65,6 +65,13 @@ views:
 YAML
 }
 
+# stop gracefully first: HA writes pending .storage changes (config entries,
+# onboarding) on shutdown, a kill would lose them
+stop_ha() {
+  docker stop -t 60 "$HA" >/dev/null 2>&1 || true
+  docker rm -f "$HA" >/dev/null 2>&1 || true
+}
+
 # run_ha [publish]: the HA container, with the port published only when asked
 run_ha() {
   local publish=()
@@ -73,7 +80,7 @@ run_ha() {
     [ "$LAN" = 1 ] && addr=0.0.0.0
     publish=(-p "$addr:${PORT}:8123")
   fi
-  docker rm -f "$HA" >/dev/null 2>&1 || true
+  stop_ha
   docker run -d --name "$HA" --network "$NET" "${publish[@]}" \
     -e TZ="$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)" \
     -v "$CONFIG:/config" \
@@ -89,6 +96,15 @@ wait_http() {
     sleep 1
   done
   echo "dev HA did not come up" >&2
+  exit 1
+}
+
+wait_host() {
+  for _ in $(seq 1 60); do
+    curl -s -o /dev/null "http://127.0.0.1:${PORT}/manifest.json" && return 0
+    sleep 1
+  done
+  echo "dev HA is not reachable on port ${PORT}" >&2
   exit 1
 }
 
@@ -137,6 +153,18 @@ if os.environ.get("FAKE_TOKEN"):
     f = post(f"/api/config/config_entries/flow/{f['flow_id']}", {"token": os.environ["FAKE_TOKEN"]}, token)
     print("sendspin_sync:", f.get("type"), f.get("title", f.get("errors")))
 PY
+  # HA writes .storage with a delay: wait until it is on disk before the restart
+  local entry=""
+  [ "$BACKEND" = fake ] && entry=sendspin_sync
+  docker exec -e ENTRY="$entry" "$HA" sh -c '
+    for _ in $(seq 1 60); do
+      if grep -q "\"integration\"" /config/.storage/onboarding 2>/dev/null; then
+        [ -z "$ENTRY" ] && exit 0
+        grep -q "\"$ENTRY\"" /config/.storage/core.config_entries 2>/dev/null && exit 0
+      fi
+      sleep 1
+    done
+    echo "onboarding was not saved" >&2; exit 1'
   touch "$DEV/onboarded"
 }
 
@@ -150,7 +178,7 @@ case "$cmd" in
     write_config
     password="$(new_password)"
     if [ -f "$DEV/onboarded" ]; then
-      docker rm -f "$HA" >/dev/null 2>&1 || true
+      stop_ha
       set_password "$password"
     else
       run_ha
@@ -159,6 +187,7 @@ case "$cmd" in
     fi
     run_ha publish
     wait_http
+    wait_host
     echo "$BACKEND" > "$DEV/backend"
     bind=127.0.0.1
     [ "$LAN" = 1 ] && bind="0.0.0.0 (all interfaces)"
@@ -172,7 +201,8 @@ case "$cmd" in
     docker restart "$HA" >/dev/null && wait_http && echo "dev HA restarted"
     ;;
   down)
-    docker rm -f "$HA" "$FAKE" >/dev/null 2>&1 || true
+    stop_ha
+    docker rm -f "$FAKE" >/dev/null 2>&1 || true
     ;;
   logs)
     docker logs -f "$HA"

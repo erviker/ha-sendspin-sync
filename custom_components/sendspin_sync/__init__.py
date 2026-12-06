@@ -105,6 +105,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: SendspinSyncConfigEntry)
     client = MaClient(async_get_clientsession(hass), entry.data[CONF_URL], entry.data[CONF_TOKEN])
     coordinator = SendspinSyncCoordinator(hass, entry, client)
     await coordinator.async_config_entry_first_refresh()
+    # first numpy import (for signal_tag) off the event loop
+    await hass.async_add_executor_job(signal_tag, DEFAULT_MEASURE_SIGNAL)
 
     async def prepare_signal(name: str) -> None:
         await ensure_signal(hass, name)

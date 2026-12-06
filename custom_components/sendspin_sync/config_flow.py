@@ -67,7 +67,7 @@ from .core.auth import (
     server_info,
     token_name,
 )
-from .core.ma_client import MaAuthError, MaClient, MaConnectionError, MaError
+from .core.ma_client import MaAuthError, MaClient, MaConnectionError, MaError, MaRedirectError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -254,10 +254,14 @@ class SendspinSyncConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
+        placeholders = {"location": ""}
         if user_input is not None:
             url = user_input[CONF_URL].rstrip("/")
             try:
                 self._info = await server_info(async_get_clientsession(self.hass), url)
+            except MaRedirectError as err:
+                errors["base"] = "redirect"
+                placeholders["location"] = err.location or "?"
             except MaError:
                 errors["base"] = "cannot_connect"
             else:
@@ -270,6 +274,7 @@ class SendspinSyncConfigFlow(ConfigFlow, domain=DOMAIN):
             step_id="user",
             data_schema=vol.Schema({vol.Required(CONF_URL, default=default): str}),
             errors=errors,
+            description_placeholders=placeholders,
         )
 
     async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> ConfigFlowResult:

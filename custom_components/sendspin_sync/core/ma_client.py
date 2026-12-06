@@ -12,6 +12,7 @@ import itertools
 from typing import Any
 
 import aiohttp
+from yarl import URL
 
 DELAY_KEY = "sendspin_static_delay"
 DELAY_MIN_MS = 0
@@ -37,6 +38,26 @@ class MaCommandError(MaError):
         super().__init__(f"{command}: HTTP {status}: {text[:200]}")
         self.command = command
         self.status = status
+
+
+class MaRedirectError(MaCommandError):
+    """MA (or a proxy in front of it) answered with a redirect. Never followed:
+    the bearer token would go along."""
+
+    def __init__(self, command: str, status: int, location: str) -> None:
+        super().__init__(command, status, f"redirect to {location or '?'} (use that address)")
+        self.location = location
+
+
+def redirect_origin(resp: aiohttp.ClientResponse) -> str:
+    """Scheme, host and port of a redirect target (no path, no credentials)."""
+    target = resp.headers.get("Location")
+    if not target:
+        return ""
+    try:
+        return str(resp.url.join(URL(target)).origin())
+    except ValueError:
+        return ""
 
 
 class QueueTooLargeError(MaError):
@@ -94,7 +115,7 @@ class MaClient:
                 allow_redirects=False,
             ) as resp:
                 if 300 <= resp.status < 400:
-                    raise MaCommandError(command, resp.status, "redirect")
+                    raise MaRedirectError(command, resp.status, redirect_origin(resp))
                 text = await resp.text()
                 if resp.status in (401, 403):
                     raise MaAuthError(f"{command}: HTTP {resp.status}")

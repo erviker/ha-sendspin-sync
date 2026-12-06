@@ -37,7 +37,15 @@ from urllib.parse import quote, urlparse
 
 import aiohttp
 
-from .ma_client import MaAuthError, MaClient, MaConnectionError, MaError, describe_error
+from .ma_client import (
+    MaAuthError,
+    MaClient,
+    MaConnectionError,
+    MaError,
+    MaRedirectError,
+    describe_error,
+    redirect_origin,
+)
 
 # 0.3.2 and older named every token this; it is only revoked when it is the
 # token of the entry being replaced (another Home Assistant may use the name)
@@ -136,6 +144,8 @@ async def server_info(session: aiohttp.ClientSession, api_url: str) -> dict[str,
             timeout=aiohttp.ClientTimeout(total=10),
             allow_redirects=False,
         ) as resp:
+            if 300 <= resp.status < 400:
+                raise MaRedirectError("/info", resp.status, redirect_origin(resp))
             if resp.status != 200:
                 raise MaConnectionError(f"/info: HTTP {resp.status}")
             return await resp.json(content_type=None)

@@ -303,6 +303,20 @@ async def test_user_edits_during_the_session_are_kept(env):
     assert report["warnings"]
 
 
+async def test_queue_emptied_by_the_user_is_not_rebuilt(env):
+    fake, mgr = env
+    fake.add_queue("syncgroup_one", ["lib://a", "lib://b"], current=0, state="playing")
+    await mgr.start("syncgroup_one", "chirp", 20)
+    # someone removes everything but the (playing) test signal during the session
+    q = fake.queues["syncgroup_one"]
+    q["items"] = [i for i in q["items"] if SIGNAL_PATH in i["name"]]
+    q["current_index"] = 0
+    report = await mgr.stop()
+    assert not any(SIGNAL_PATH not in n for n in queue_names(fake))  # nothing came back
+    assert not any(c == "player_queues/play_media" and a["option"] == "add" for c, a in fake.calls)
+    assert report["warnings"]
+
+
 async def test_only_this_sessions_signal_is_removed(env):
     fake, mgr = env
     fake.add_queue("syncgroup_one", ["lib://a"], current=0, state="playing")

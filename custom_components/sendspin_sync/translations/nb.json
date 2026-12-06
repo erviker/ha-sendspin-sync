@@ -57,6 +57,7 @@
     "error": {
       "invalid_auth": "Music Assistant avviste tokenet.",
       "cannot_connect": "Fikk ikke kontakt med Music Assistant på den adressen.",
+      "redirect": "Music Assistant svarte med en videresending til {location}. Skriv inn den adressen (tokenet sendes aldri til et videresendingsmål).",
       "login_failed": "Innloggingen i Music Assistant ble ikke fullført. Prøv igjen.",
       "not_admin": "Music Assistant-brukeren må være administrator for å endre spillerinnstillinger.",
       "unknown": "Uventet svar fra Music Assistant (se loggen)."
