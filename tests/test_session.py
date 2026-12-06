@@ -197,3 +197,190 @@ async def test_noise_session_has_short_idle_timeout(env):
     session = await mgr.start("syncgroup_one", "clicks", 30)
     assert mgr._session_timeout(session) == mgr._timeout_s
     await mgr.stop()
+
+
+# --- M2: large (paged) queues are restored exactly or left alone -----------
+
+BIG = [f"lib://t{i}" for i in range(1200)]
+
+
+def queue_names(fake):
+    return [i["name"] for i in fake.queues["syncgroup_one"]["items"]]
+
+
+async def test_large_playing_queue_is_restored_exactly(env):
+    fake, mgr = env
+    items = fake.add_queue("syncgroup_one", BIG, current=10, state="playing", elapsed=42)
+    ids = [i["queue_item_id"] for i in items]
+    await mgr.start("syncgroup_one", "chirp", 20)
+    report = await mgr.stop()
+    q = fake.queues["syncgroup_one"]
+    assert [i["queue_item_id"] for i in q["items"]] == ids  # same items, same ids
+    assert q["state"] == "playing" and q["current_index"] == 10 and q["elapsed_time"] == 42
+    assert report["warnings"] == []
+    assert not any(c == "player_queues/clear" for c, _ in fake.calls)
+
+
+async def test_large_queue_rebuilt_exactly_when_ma_ignores_delete(env):
+    fake, mgr = env
+    fake.add_queue("syncgroup_one", BIG, current=3, state="idle")
+    fake.ignore_delete = True
+    await mgr.start("syncgroup_one", "chirp", 20)
+    report = await mgr.stop()
+    assert queue_names(fake) == BIG
+    assert report["warnings"] == []
+
+
+async def test_large_ended_queue_is_rebuilt_exactly(env):
+    fake, mgr = env
+    fake.add_queue("syncgroup_one", BIG, current=1199, state="idle", ended=True)
+    await mgr.start("syncgroup_one", "chirp", 20)
+    assert len(fake.queues["syncgroup_one"]["items"]) == 1  # MA cleared it for the signal
+    report = await mgr.stop()
+    assert queue_names(fake) == BIG
+    assert any("rebuilt" in w for w in report["warnings"])
+
+
+async def test_queue_over_the_cap_is_never_cleared(env):
+    fake, mgr = env
+    mgr._queue_max = 1000
+    items = fake.add_queue("syncgroup_one", BIG, current=5, state="playing", elapsed=7)
+    ids = [i["queue_item_id"] for i in items]
+    await mgr.start("syncgroup_one", "chirp", 20)
+    assert mgr.session.signal_item_ids  # remembered by id, no listing needed
+    report = await mgr.stop()
+    q = fake.queues["syncgroup_one"]
+    assert [i["queue_item_id"] for i in q["items"]] == ids
+    assert q["current_index"] == 5 and q["state"] == "playing"
+    assert report["warnings"] == []
+    assert not any(c == "player_queues/clear" for c, _ in fake.calls)
+    assert all(a.get("offset", 0) < 1000 for c, a in fake.calls if c == "player_queues/items")
+
+
+async def test_queue_over_the_cap_with_stuck_signal_is_left_alone(env):
+    fake, mgr = env
+    mgr._queue_max = 1000
+    fake.add_queue("syncgroup_one", BIG, current=5, state="idle")
+    fake.ignore_delete = True
+    await mgr.start("syncgroup_one", "chirp", 20)
+    report = await mgr.stop()
+    names = queue_names(fake)
+    assert [n for n in names if SIGNAL_PATH not in n] == BIG  # nothing lost
+    assert any("still in the group queue" in w for w in report["warnings"])
+    assert not any(c == "player_queues/clear" for c, _ in fake.calls)
+
+
+async def test_ended_queue_that_cannot_be_rebuilt_is_not_touched(env):
+    fake, mgr = env
+    mgr._queue_max = 1000
+    fake.add_queue("syncgroup_one", BIG, current=1199, state="idle", ended=True)
+    with pytest.raises(SessionError):
+        await mgr.start("syncgroup_one", "chirp", 20)
+    assert queue_names(fake) == BIG
+    assert mgr.session is None
+    assert not any(c == "player_queues/play_media" for c, _ in fake.calls)
+
+
+async def test_ended_queue_with_items_without_uri_is_not_touched(env):
+    fake, mgr = env
+    fake.add_queue("syncgroup_one", ["lib://a", "lib://b"], current=1, state="idle", ended=True)
+    fake.queues["syncgroup_one"]["items"][0]["media_item"] = {}  # e.g. a radio stream item
+    with pytest.raises(SessionError):
+        await mgr.start("syncgroup_one", "chirp", 20)
+    assert len(fake.queues["syncgroup_one"]["items"]) == 2
+
+
+async def test_user_edits_during_the_session_are_kept(env):
+    fake, mgr = env
+    fake.add_queue("syncgroup_one", ["lib://a", "lib://b"], current=0, state="idle")
+    fake.ignore_delete = True
+    await mgr.start("syncgroup_one", "chirp", 20)
+    fake.queues["syncgroup_one"]["items"].append(fake._item("lib://added-by-user"))
+    report = await mgr.stop()
+    names = queue_names(fake)
+    assert "lib://added-by-user" in names and names[0] == "lib://a"
+    assert not any(c == "player_queues/clear" for c, _ in fake.calls)
+    assert report["warnings"]
+
+
+async def test_only_this_sessions_signal_is_removed(env):
+    fake, mgr = env
+    fake.add_queue("syncgroup_one", ["lib://a"], current=0, state="playing")
+    stale = fake._item(f"{BASE}{SIGNAL_PATH}noise.wav?s=old-session")
+    fake.queues["syncgroup_one"]["items"].append(stale)
+    await mgr.start("syncgroup_one", "chirp", 20)
+    await mgr.stop()
+    ids = [i["queue_item_id"] for i in fake.queues["syncgroup_one"]["items"]]
+    assert stale["queue_item_id"] in ids  # not ours, not deleted
+    deleted = [a["item_id_or_index"] for c, a in fake.calls if c == "player_queues/delete_item"]
+    assert stale["queue_item_id"] not in deleted
+
+
+# --- M4: only the starter keeps the session alive ----------------------------
+
+
+async def test_session_is_kept_alive_only_with_its_keepalive_token(env):
+    fake, mgr = env
+    session = await mgr.start("syncgroup_one", None, 5)
+    session.last_activity = 0.0
+    assert mgr.keepalive("wrong") is False
+    assert mgr.keepalive("") is False
+    assert session.last_activity == 0.0
+    assert mgr.keepalive(session.keepalive_token) is True
+    assert session.last_activity > 0
+    assert "keepalive_token" not in session.as_dict() and "signal_token" not in session.as_dict()
+    assert session.keepalive_token not in str(session.as_dict())
+    await mgr.stop()
+    assert mgr.keepalive(session.keepalive_token) is False
+
+
+async def test_idle_session_expires_without_keepalive(env):
+    fake, mgr = env
+    mgr._timeout_s = 0.2
+    await mgr.start("syncgroup_one", None, 5)
+    # what a passive card does: read the state, never touch
+    for _ in range(5):
+        _ = mgr.session and mgr.session.as_dict()
+        await asyncio.sleep(0.1)
+    assert mgr.session is None
+
+
+# --- L3: per-session signal token ------------------------------------------
+
+
+async def test_signal_token_is_random_and_checked(env):
+    fake, mgr = env
+    assert mgr.signal_allowed("chirp", "x") is False
+    session = await mgr.start("syncgroup_one", "chirp", 20)
+    play = [a for c, a in fake.calls if c == "player_queues/play_media"][0]
+    assert play["media"].endswith(f"?s={session.signal_token}") and len(session.signal_token) >= 16
+    assert mgr.signal_allowed("chirp", session.signal_token)
+    assert not mgr.signal_allowed("noise", session.signal_token)
+    assert not mgr.signal_allowed("chirp", session.signal_token[:-1])
+    assert not mgr.signal_allowed("chirp", None)
+    await mgr.stop()
+    assert not mgr.signal_allowed("chirp", session.signal_token)
+
+
+async def test_signal_is_prepared_before_anything_changes(env):
+    fake, mgr = env
+    order = []
+
+    async def prepare(name):
+        order.append(("prepare", name, len(fake.calls)))
+
+    mgr._prepare_signal = prepare
+    await mgr.start("syncgroup_one", "musical", 20)
+    assert order and order[0][1] == "musical"
+    before = [c for c, _ in fake.calls[: order[0][2]]]
+    assert not any(c.startswith("players/cmd") or c == "player_queues/play_media" for c in before)
+    await mgr.stop()
+
+    async def broken(name):
+        raise OSError("disk full")
+
+    mgr._prepare_signal = broken
+    fake.calls.clear()
+    with pytest.raises(SessionError):
+        await mgr.start("syncgroup_one", "musical", 20)
+    assert not any(c.startswith("players/cmd") for c, _ in fake.calls)

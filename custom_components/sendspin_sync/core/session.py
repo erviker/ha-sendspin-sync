@@ -4,7 +4,14 @@ and restore everything afterwards.
 Restore limits (MA 2.10 queue semantics):
 - ``play`` inserts the signal after the current item; on a queue that had
   already *ended* MA clears it first. We keep the item URIs and rebuild the
-  queue with ``add`` in that case (position within the track is lost).
+  queue with ``add`` in that case (position within the track is lost), but
+  only when the snapshot is complete and exact; otherwise the session refuses
+  to play a signal into that queue.
+- Restore removes only this session's signal item(s), by id. The queue is only
+  cleared and rebuilt when nothing but signal items is left in it, or when it
+  still equals the snapshot item for item (no edits during the session).
+  Otherwise it is left alone and the report carries a warning.
+- Queues larger than ``QUEUE_SNAPSHOT_MAX`` items are never listed or rebuilt.
 - A queue that was *paused* comes back stopped on the same item.
 - Members that were playing from another queue get that queue resumed.
 - The signal is played with repeat "one" so the group never falls through to
@@ -14,13 +21,16 @@ Restore limits (MA 2.10 queue semantics):
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
+import secrets
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
-from .ma_client import MaClient, MaCommandError, MaError
+from .ma_client import MaClient, MaCommandError, MaError, QueueTooLargeError
 from .model import build_groups, player_index, sendspin_target
 
 _LOGGER = logging.getLogger(__name__)
@@ -34,6 +44,9 @@ NOISE_TIMEOUT_S = 3 * 60
 # older volume wins. Space them out and always send the volume last.
 COMMAND_GAP_S = 0.3
 RESTORE_SETTLE_S = 0.8
+# above this many items the queue is not snapshotted and never rebuilt; the
+# restore then only removes the signal item by id
+QUEUE_SNAPSHOT_MAX = 2000
 
 
 class SessionError(Exception):
@@ -49,6 +62,12 @@ class QueueSnapshot:
     item_ids: list[str]
     uris: list[str]
     repeat_mode: str | None = None
+    ended: bool = False
+    count: int | None = None
+    # every item was read (not too large, the count matches, every item has an id)
+    complete: bool = True
+    # complete and every item has a URI: a rebuild gives the same items back
+    exact: bool = True
 
 
 @dataclass
@@ -61,7 +80,12 @@ class Session:
     volumes: dict[str, tuple[int | None, bool | None]]
     queue: QueueSnapshot | None
     other_queues: list[str]
-    marker: str | None = None
+    # Secret per session: the signal URL handed to MA carries ``signal_token``
+    # (the unauthenticated signal view checks it); ``keepalive_token`` is only
+    # returned to the caller that started the session.
+    signal_token: str = field(default_factory=lambda: secrets.token_urlsafe(16))
+    keepalive_token: str = field(default_factory=lambda: secrets.token_urlsafe(16))
+    signal_item_ids: list[str] = field(default_factory=list)
     solo: str | None = None
     muted_by_volume: set[str] = field(default_factory=set)
     started_at: float = field(default_factory=time.time)
@@ -112,6 +136,16 @@ def _is_signal_item(item: dict[str, Any]) -> bool:
     return SIGNAL_PATH in json.dumps(item, default=str)
 
 
+def _is_session_item(item: dict[str, Any] | None, session: Session) -> bool:
+    """The item plays this session's signal (its URL carries the token)."""
+    if not item:
+        return False
+    if _item_id(item) in session.signal_item_ids:
+        return True
+    text = json.dumps(item, default=str)
+    return SIGNAL_PATH in text and session.signal_token in text
+
+
 class SessionManager:
     """One calibration session at a time (there is one MA)."""
 
@@ -123,7 +157,11 @@ class SessionManager:
         on_change: Callable[[], None] | None = None,
         command_gap_s: float = COMMAND_GAP_S,
         restore_settle_s: float = RESTORE_SETTLE_S,
+        prepare_signal: Callable[[str], Awaitable[Any]] | None = None,
+        queue_snapshot_max: int = QUEUE_SNAPSHOT_MAX,
     ) -> None:
+        self._prepare_signal = prepare_signal
+        self._queue_max = queue_snapshot_max
         self._gap = command_gap_s
         self._settle = restore_settle_s
         self._client = client
@@ -135,12 +173,29 @@ class SessionManager:
         self.session: Session | None = None
         self.last_report: dict[str, Any] | None = None
 
-    def signal_url(self, signal: str, marker: str) -> str:
-        return f"{self._signal_base}{SIGNAL_PATH}{signal}.wav?s={marker}"
+    def signal_url(self, signal: str, token: str) -> str:
+        return f"{self._signal_base}{SIGNAL_PATH}{signal}.wav?s={token}"
 
     def touch(self) -> None:
         if self.session:
             self.session.last_activity = time.time()
+
+    def keepalive(self, token: str) -> bool:
+        """Extend the running session, only for the caller that started it."""
+        session = self.session
+        if session is None or not token:
+            return False
+        if not hmac.compare_digest(token.encode(), session.keepalive_token.encode()):
+            return False
+        self.touch()
+        return True
+
+    def signal_allowed(self, signal: str, token: str | None) -> bool:
+        """May MA fetch this signal with this token (the running session's)?"""
+        session = self.session
+        if session is None or not token or session.signal != signal:
+            return False
+        return hmac.compare_digest(token.encode(), session.signal_token.encode())
 
     def _changed(self) -> None:
         if self._on_change:
@@ -167,9 +222,26 @@ class SessionManager:
             members = [m for m in group.members if m in index]
             if not members:
                 raise SessionError("The group has no available members")
+            if solo is not None and solo not in members:
+                raise SessionError(f"{solo} is not a member of '{group.name}'")
+            if signal and self._prepare_signal is not None:
+                # render before touching anything, so MA can fetch it at once
+                try:
+                    await self._prepare_signal(signal)
+                except Exception as err:
+                    _LOGGER.exception("Rendering the %s test signal failed", signal)
+                    raise SessionError(f"Could not prepare the test signal ({type(err).__name__})") from err
 
             volumes = {m: _volume_state(m, index) for m in members}
             queue = await self._snapshot_queue(group_id) if signal else None
+            if queue is not None and queue.ended and not queue.exact:
+                # MA clears an ended queue to play the signal; we could not put it back
+                raise SessionError(
+                    f"The queue of '{group.name}' has finished ({queue.count} items) and "
+                    "Music Assistant would clear it to play the test signal, but it cannot be "
+                    "restored exactly (too large, or items without a URI). Clear or restart "
+                    "the queue first, or start without a signal."
+                )
             other_queues = await self._other_queues(members, index, group_id) if signal else []
             session = Session(
                 group_id=group_id,
@@ -181,8 +253,6 @@ class SessionManager:
                 queue=queue,
                 other_queues=other_queues,
             )
-            if solo is not None and solo not in members:
-                raise SessionError(f"{solo} is not a member of '{group.name}'")
             self.session = session
             try:
                 # with a solo player the others are silent before the signal starts
@@ -194,10 +264,10 @@ class SessionManager:
                 )
                 session.solo = solo
                 if signal:
-                    session.marker = f"{signal}-{int(time.time() * 1000)}"
                     await self._client.play_media(
-                        group_id, self.signal_url(signal, session.marker), "play"
+                        group_id, self.signal_url(signal, session.signal_token), "play"
                     )
+                    await self._remember_signal_item(session)
                     try:
                         await self._client.queue_repeat(group_id, "one")
                     except MaCommandError as err:
@@ -211,20 +281,50 @@ class SessionManager:
             self._changed()
             return session
 
+    async def _remember_signal_item(self, session: Session) -> None:
+        """The signal is now the current item: keep its id for the restore."""
+        try:
+            queue = await self._client.queue_get(session.group_id) or {}
+        except MaError:
+            return
+        current = queue.get("current_item")
+        if _is_session_item(current, session) and (item_id := _item_id(current)):
+            if item_id not in session.signal_item_ids:
+                session.signal_item_ids.append(item_id)
+
+    async def _list_queue(self, queue_id: str) -> list[dict[str, Any]] | None:
+        """All items, or None when the queue is too large to list."""
+        try:
+            return await self._client.queue_items_all(queue_id, self._queue_max)
+        except QueueTooLargeError:
+            return None
+
     async def _snapshot_queue(self, queue_id: str) -> QueueSnapshot:
         queue = await self._client.queue_get(queue_id) or {}
-        items = await self._client.queue_items(queue_id)
-        items = [i for i in items if not _is_signal_item(i)]
         current = queue.get("current_item") or {}
-        return QueueSnapshot(
+        count = queue.get("items") if isinstance(queue.get("items"), int) else None
+        snap = QueueSnapshot(
             queue_id=queue_id,
             state=queue.get("state"),
             current_item_id=_item_id(current) if current else None,
             elapsed=float(queue.get("elapsed_time") or 0),
-            item_ids=[i for i in (_item_id(x) for x in items) if i],
-            uris=[u for u in (_item_uri(x) for x in items) if u],
+            item_ids=[],
+            uris=[],
             repeat_mode=queue.get("repeat_mode"),
+            ended=bool(queue.get("ended")),
+            count=count,
         )
+        items = None if count is not None and count > self._queue_max else await self._list_queue(queue_id)
+        if items is None:
+            snap.complete = snap.exact = False
+            return snap
+        complete = (count is None or len(items) == count) and all(_item_id(i) for i in items)
+        items = [i for i in items if not _is_signal_item(i)]
+        snap.item_ids = [i for i in (_item_id(x) for x in items) if i]
+        snap.uris = [u for u in (_item_uri(x) for x in items) if u]
+        snap.complete = complete
+        snap.exact = complete and len(snap.uris) == len(items)
+        return snap
 
     async def _other_queues(
         self, members: list[str], index: dict[str, dict[str, Any]], group_id: str
@@ -383,7 +483,7 @@ class SessionManager:
                     pass
 
         if session.queue is not None:
-            await self._restore_queue(session.queue, attempt, warnings)
+            await self._restore_queue(session, attempt, warnings)
 
         for qid in session.other_queues:
             await attempt(f"resume {qid}", self._client.queue_resume(qid))
@@ -393,60 +493,120 @@ class SessionManager:
             "warnings": warnings,
         }
 
-    async def _restore_queue(self, snap: QueueSnapshot, attempt, warnings: list[str]) -> None:
+    async def _restore_queue(self, session: Session, attempt, warnings: list[str]) -> None:
+        snap = session.queue
+        assert snap is not None
         gid = snap.queue_id
-        try:
-            items = await self._client.queue_items(gid)
-        except MaError as err:
-            warnings.append(f"read queue: {err}")
-            return
-        ids_now = {_item_id(i) for i in items}
-        originals_present = bool(snap.item_ids) and all(i in ids_now for i in snap.item_ids)
 
         if snap.repeat_mode:
             await attempt("repeat mode", self._client.queue_repeat(gid, snap.repeat_mode))
 
+        # the signal item may only have become current after start returned
+        await self._remember_signal_item(session)
+
+        if not snap.complete:
+            await self._restore_large_queue(session, attempt, warnings)
+            return
+
+        try:
+            items = await self._list_queue(gid)
+        except MaError as err:
+            warnings.append(f"read queue: {err}")
+            return
+        if items is None:
+            warnings.append("The group queue grew too large to check; only the test signal was removed")
+            await self._restore_large_queue(session, attempt, warnings)
+            return
+
+        ids_now = {_item_id(i) for i in items}
+        originals_present = all(i in ids_now for i in snap.item_ids)
         rebuilt = False
-        if originals_present:
-            if snap.state == "playing" and snap.current_item_id:
+        if snap.item_ids and not originals_present:
+            # MA cleared the (ended) queue to play the signal
+            if self._only_signal_items(items) and snap.exact:
+                warnings.append("MA cleared the finished queue; it was rebuilt (playback position lost)")
+                rebuilt = await self._rebuild(gid, snap, attempt)
+            else:
+                await self._delete_session_items(session, items, attempt)
+                warnings.append("The group queue changed during the session; it was left as it is")
+        else:
+            if snap.state == "playing" and snap.current_item_id in ids_now:
                 # move playback off the test item first: MA ignores deleting an
                 # item that is loaded in the player's buffer
                 await attempt(
                     "resume playback",
                     self._client.play_index(gid, snap.current_item_id, int(snap.elapsed)),
                 )
-            for item in items:
-                if _item_id(item) and _item_id(item) not in snap.item_ids:
-                    await attempt("remove test signal", self._client.delete_item(gid, _item_id(item)))
+            await self._delete_session_items(session, items, attempt)
             try:
-                left = [
-                    i for i in await self._client.queue_items(gid) if _item_id(i) not in snap.item_ids
-                ]
+                after = await self._list_queue(gid)
             except MaError:
-                left = []
-            if left and snap.state != "playing" and snap.uris:
-                # the stopped test item is still "in buffer": rebuild the same items
-                await attempt("clear queue", self._client.queue_clear(gid))
-                await attempt("rebuild queue", self._client.play_media(gid, snap.uris, "add"))
-                rebuilt = True
-        elif snap.uris:
-            warnings.append("MA cleared the finished queue; it was rebuilt (playback position lost)")
-            await attempt("clear queue", self._client.queue_clear(gid))
-            await attempt("rebuild queue", self._client.play_media(gid, snap.uris, "add"))
-            rebuilt = True
-        else:
-            await attempt("clear queue", self._client.queue_clear(gid))
+                after = None
+            left = [i for i in after or [] if _is_session_item(i, session)]
+            if left:
+                # the stopped test item is still "in buffer" and MA ignored the delete
+                if self._only_signal_items(after or []):
+                    # the queue was empty before: nothing but test signals to clear
+                    rebuilt = await attempt("clear queue", self._client.queue_clear(gid))
+                elif snap.exact and self._unchanged(after or [], snap):
+                    rebuilt = await self._rebuild(gid, snap, attempt)
 
         try:
-            after = await self._client.queue_items(gid)
+            final = await self._list_queue(gid)
         except MaError:
             return
-        if originals_present and not rebuilt:
-            leftover = [i for i in after if _item_id(i) not in snap.item_ids]
-        else:
-            leftover = after if len(after) != len(snap.uris) else []
-        if leftover or any(_is_signal_item(i) for i in after):
-            warnings.append("The group queue differs from before (test signal may still be in it)")
+        if final is None:
+            return
+        if any(_is_session_item(i, session) for i in final):
+            warnings.append("The test signal is still in the group queue; remove it in Music Assistant")
+        elif not self._unchanged(final, snap) and not rebuilt and originals_present:
+            warnings.append("The group queue differs from before (it was changed during the session)")
+        elif rebuilt and [_item_uri(i) for i in final] != snap.uris:
+            warnings.append("The rebuilt group queue differs from before")
+
+    async def _restore_large_queue(self, session: Session, attempt, warnings: list[str]) -> None:
+        """Too many items to list: put playback back and delete the signal by id."""
+        snap = session.queue
+        assert snap is not None
+        gid = snap.queue_id
+        if snap.state == "playing" and snap.current_item_id:
+            await attempt(
+                "resume playback",
+                self._client.play_index(gid, snap.current_item_id, int(snap.elapsed)),
+            )
+        if not session.signal_item_ids:
+            warnings.append("Could not find the test signal in the large group queue; remove it in Music Assistant")
+            return
+        for item_id in session.signal_item_ids:
+            await attempt("remove test signal", self._client.delete_item(gid, item_id))
+        try:
+            current = (await self._client.queue_get(gid) or {}).get("current_item")
+        except MaError:
+            return
+        if _is_session_item(current, session):
+            warnings.append("The test signal is still in the group queue; remove it in Music Assistant")
+
+    @staticmethod
+    def _only_signal_items(items: list[dict[str, Any]]) -> bool:
+        return all(_is_signal_item(i) for i in items)
+
+    @staticmethod
+    def _unchanged(items: list[dict[str, Any]], snap: QueueSnapshot) -> bool:
+        """The queue, without signal items, still equals the snapshot in order."""
+        return [_item_id(i) for i in items if not _is_signal_item(i)] == snap.item_ids
+
+    async def _delete_session_items(self, session: Session, items: list[dict[str, Any]], attempt) -> None:
+        ids = [_item_id(i) for i in items if _is_session_item(i, session)]
+        for item_id in dict.fromkeys(i for i in ids if i):
+            await attempt("remove test signal", self._client.delete_item(session.group_id, item_id))
+
+    async def _rebuild(self, gid: str, snap: QueueSnapshot, attempt) -> bool:
+        """Clear and re-add the snapshot. Callers made sure that is exact."""
+        if not await attempt("clear queue", self._client.queue_clear(gid)):
+            return False
+        if snap.uris:
+            return await attempt("rebuild queue", self._client.play_media(gid, snap.uris, "add"))
+        return True
 
     # watchdog ----------------------------------------------------------------
 

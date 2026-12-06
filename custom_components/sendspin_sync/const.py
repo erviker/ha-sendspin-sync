@@ -1,10 +1,12 @@
 """Constants for sendspin_sync."""
 
 DOMAIN = "sendspin_sync"
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 
 CONF_URL = "url"
 CONF_TOKEN = "token"
+# True when this integration created the MA token (revoked when the entry is removed)
+CONF_TOKEN_CREATED = "token_created"
 CONF_SIGNAL_BASE_URL = "signal_base_url"
 CONF_SCAN_INTERVAL = "scan_interval"
 

@@ -1,27 +1,34 @@
 #!/usr/bin/env bash
 # Local development Home Assistant for sendspin_sync (never touches production).
 #
-#   scripts/dev.sh up [fake|real]   start dev HA (default backend: fake MA)
-#   scripts/dev.sh restart          restart dev HA (seconds, affects nobody)
-#   scripts/dev.sh down             stop and remove the dev containers
-#   scripts/dev.sh logs             follow the dev HA log
-#   scripts/dev.sh test-ha          run tests/ha_harness in a throwaway HA container
+#   scripts/dev.sh up [fake|real] [--lan]   start dev HA (default backend: fake MA)
+#   scripts/dev.sh restart                  restart dev HA (seconds, affects nobody)
+#   scripts/dev.sh down                     stop and remove the dev containers
+#   scripts/dev.sh logs                     follow the dev HA log
+#   scripts/dev.sh test-ha                  run tests/ha_harness in a throwaway HA container
 #
-# Dev HA: http://localhost:8123 (user dev / password dev-dev-dev). localhost is a
-# secure context, so the microphone works in the desktop browser.
+# Dev HA: http://localhost:8123, user dev. Every `up` sets a new random password
+# and prints it. localhost is a secure context, so the microphone works there.
+# The port is bound to 127.0.0.1 only; `--lan` (or DEV_LAN=1) binds all
+# interfaces, e.g. so a real Music Assistant elsewhere can fetch the test signal.
+# Onboarding happens before the port is published.
+#
+# Environment: HA_VERSION, DEV_PORT, DEV_DIR (default .dev), DEV_PREFIX
+# (container/network name prefix, default sss-dev).
 set -euo pipefail
 
 HA_VERSION="${HA_VERSION:-2026.11.3}"
 IMAGE="ghcr.io/home-assistant/home-assistant:${HA_VERSION}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-DEV="$REPO/.dev"
+DEV="${DEV_DIR:-$REPO/.dev}"
 CONFIG="$DEV/ha-config"
-NET=sss-dev
-HA=sss-dev-ha
-FAKE=sss-dev-fake-ma
+PREFIX="${DEV_PREFIX:-sss-dev}"
+NET="$PREFIX"
+HA="$PREFIX-ha"
+FAKE="$PREFIX-fake-ma"
 PORT="${DEV_PORT:-8123}"
 USER_NAME=dev
-USER_PASS=dev-dev-dev
+LAN="${DEV_LAN:-0}"
 
 need_net() { docker network inspect "$NET" >/dev/null 2>&1 || docker network create "$NET" >/dev/null; }
 
@@ -31,10 +38,10 @@ start_fake() {
     -v "$REPO/tests:/repo/tests:ro" --entrypoint python3 "$IMAGE" /repo/tests/dev_fake_ma.py --port 18095 >/dev/null
 }
 
-start_ha() {
+write_config() {
   mkdir -p "$CONFIG"
-  if [ ! -f "$CONFIG/configuration.yaml" ]; then
-    cat > "$CONFIG/configuration.yaml" <<YAML
+  [ -f "$CONFIG/configuration.yaml" ] && return 0
+  cat > "$CONFIG/configuration.yaml" <<YAML
 default_config:
 logger:
   default: info
@@ -49,67 +56,87 @@ lovelace:
       show_in_sidebar: true
       filename: sendspin-dev.yaml
 YAML
-    cat > "$CONFIG/sendspin-dev.yaml" <<YAML
+  cat > "$CONFIG/sendspin-dev.yaml" <<YAML
 title: Sendspin dev
 views:
   - title: Lydsynk
     cards:
       - type: custom:sendspin-sync-card
 YAML
+}
+
+# run_ha [publish]: the HA container, with the port published only when asked
+run_ha() {
+  local publish=()
+  if [ "${1:-}" = publish ]; then
+    local addr=127.0.0.1
+    [ "$LAN" = 1 ] && addr=0.0.0.0
+    publish=(-p "$addr:${PORT}:8123")
   fi
-  local bind="127.0.0.1:${PORT}:8123"
-  # the real MA must be able to fetch the test signal from this HA
-  [ "${BACKEND}" = real ] && bind="0.0.0.0:${PORT}:8123"
   docker rm -f "$HA" >/dev/null 2>&1 || true
-  docker run -d --name "$HA" --network "$NET" -p "$bind" \
+  docker run -d --name "$HA" --network "$NET" "${publish[@]}" \
     -e TZ="$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)" \
     -v "$CONFIG:/config" \
     -v "$REPO/custom_components/sendspin_sync:/config/custom_components/sendspin_sync:ro" \
     "$IMAGE" >/dev/null
-  echo "$BACKEND" > "$DEV/backend"
 }
 
+# wait from inside the container, so nothing needs a published port
 wait_http() {
   for _ in $(seq 1 120); do
-    curl -s -o /dev/null "http://127.0.0.1:${PORT}/manifest.json" && return 0
+    docker exec "$HA" python3 -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8123/manifest.json", timeout=2)' \
+      >/dev/null 2>&1 && return 0
     sleep 1
   done
   echo "dev HA did not come up" >&2
   exit 1
 }
 
+new_password() { python3 -c 'import secrets; print(secrets.token_urlsafe(18))'; }
+
+# set the dev user's password while HA is stopped (the auth script edits .storage)
+set_password() {
+  docker run --rm -e NEW_PASSWORD="$1" -v "$CONFIG:/config" --entrypoint sh "$IMAGE" -c \
+    "python3 -m homeassistant --script auth -c /config change_password $USER_NAME \"\$NEW_PASSWORD\"" >/dev/null
+}
+
+# onboarding through docker exec, before the port is published
 onboard() {
-  [ -f "$DEV/onboarded" ] && return 0
-  local base="http://127.0.0.1:${PORT}" client="http://127.0.0.1:${PORT}/"
-  local code token
-  code=$(curl -sf -X POST "$base/api/onboarding/users" -H 'content-type: application/json' \
-    -d "{\"client_id\":\"$client\",\"name\":\"Dev\",\"username\":\"$USER_NAME\",\"password\":\"$USER_PASS\",\"language\":\"en\"}" \
-    | python3 -c 'import sys,json; print(json.load(sys.stdin)["auth_code"])')
-  token=$(curl -sf -X POST "$base/auth/token" -d "grant_type=authorization_code&code=$code&client_id=$client" \
-    | python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])')
-  for step in core_config analytics; do
-    curl -sf -o /dev/null -X POST "$base/api/onboarding/$step" -H "Authorization: Bearer $token" -H 'content-type: application/json' -d '{}'
-  done
-  curl -sf -o /dev/null -X POST "$base/api/onboarding/integration" -H "Authorization: Bearer $token" \
-    -H 'content-type: application/json' -d "{\"client_id\":\"$client\",\"redirect_uri\":\"$client\"}"
+  local password="$1" fake_token=""
   if [ "$BACKEND" = fake ]; then
-    # connect sendspin_sync to the fake MA with its fixed token
-    local fake_token
     fake_token=$(docker exec "$FAKE" python3 -c 'import sys; sys.path.insert(0, "/repo/tests"); from fake_ma import TOKEN; print(TOKEN)')
-    python3 - "$base" "$token" "$fake_token" <<'PY'
-import json, sys, urllib.request
-base, token, TOKEN = sys.argv[1:]
-def post(path, body):
-    req = urllib.request.Request(base + path, data=json.dumps(body).encode(), method="POST",
-        headers={"Authorization": "Bearer " + token, "content-type": "application/json"})
-    return json.load(urllib.request.urlopen(req))
-f = post("/api/config/config_entries/flow", {"handler": "sendspin_sync"})
-f = post(f"/api/config/config_entries/flow/{f['flow_id']}", {"url": "http://sss-dev-fake-ma:18095"})
-f = post(f"/api/config/config_entries/flow/{f['flow_id']}", {"next_step_id": "manual"})
-f = post(f"/api/config/config_entries/flow/{f['flow_id']}", {"token": TOKEN})
-print("sendspin_sync:", f.get("type"), f.get("title", f.get("errors")))
-PY
   fi
+  docker exec -i -e DEV_USER="$USER_NAME" -e DEV_PASSWORD="$password" -e FAKE_TOKEN="$fake_token" \
+    -e FAKE_URL="http://$FAKE:18095" "$HA" python3 - <<'PY'
+import json, os, urllib.parse, urllib.request
+base = "http://127.0.0.1:8123"
+client = base + "/"
+
+def post(path, body, token=None, form=False):
+    data = urllib.parse.urlencode(body).encode() if form else json.dumps(body).encode()
+    headers = {"content-type": "application/x-www-form-urlencoded" if form else "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    with urllib.request.urlopen(urllib.request.Request(base + path, data=data, headers=headers, method="POST")) as resp:
+        text = resp.read()
+    return json.loads(text) if text else {}
+
+code = post("/api/onboarding/users", {"client_id": client, "name": "Dev", "username": os.environ["DEV_USER"],
+                                       "password": os.environ["DEV_PASSWORD"], "language": "en"})["auth_code"]
+token = post("/auth/token", {"grant_type": "authorization_code", "code": code, "client_id": client}, form=True)["access_token"]
+for step in ("core_config", "analytics"):
+    post(f"/api/onboarding/{step}", {}, token)
+post("/api/onboarding/integration", {"client_id": client, "redirect_uri": client}, token)
+if os.environ.get("FAKE_TOKEN"):
+    # connect sendspin_sync to the fake MA with its fixed token
+    f = post("/api/config/config_entries/flow", {"handler": "sendspin_sync"}, token)
+    f = post(f"/api/config/config_entries/flow/{f['flow_id']}", {"url": os.environ["FAKE_URL"]}, token)
+    if f.get("step_id") == "insecure":
+        f = post(f"/api/config/config_entries/flow/{f['flow_id']}", {}, token)
+    f = post(f"/api/config/config_entries/flow/{f['flow_id']}", {"next_step_id": "manual"}, token)
+    f = post(f"/api/config/config_entries/flow/{f['flow_id']}", {"token": os.environ["FAKE_TOKEN"]}, token)
+    print("sendspin_sync:", f.get("type"), f.get("title", f.get("errors")))
+PY
   touch "$DEV/onboarded"
 }
 
@@ -117,13 +144,29 @@ cmd="${1:-up}"
 case "$cmd" in
   up)
     BACKEND="${2:-$(cat "$DEV/backend" 2>/dev/null || echo fake)}"
+    [ "${3:-}" = "--lan" ] && LAN=1
     need_net
     if [ "$BACKEND" = fake ]; then start_fake; else docker rm -f "$FAKE" >/dev/null 2>&1 || true; fi
-    start_ha
+    write_config
+    password="$(new_password)"
+    if [ -f "$DEV/onboarded" ]; then
+      docker rm -f "$HA" >/dev/null 2>&1 || true
+      set_password "$password"
+    else
+      run_ha
+      wait_http
+      onboard "$password"
+    fi
+    run_ha publish
     wait_http
-    onboard
-    echo "dev HA: http://localhost:${PORT}  (user $USER_NAME / $USER_PASS, backend: $BACKEND)"
-    [ "$BACKEND" = real ] && echo "REAL Music Assistant: real speakers. Never start a test signal unless someone is present."
+    echo "$BACKEND" > "$DEV/backend"
+    bind=127.0.0.1
+    [ "$LAN" = 1 ] && bind="0.0.0.0 (all interfaces)"
+    echo "dev HA: http://localhost:${PORT}  (user $USER_NAME / $password, bound to $bind, backend: $BACKEND)"
+    if [ "$BACKEND" = real ]; then
+      echo "REAL Music Assistant: real speakers. Never start a test signal unless someone is present."
+      [ "$LAN" = 1 ] || echo "Bound to localhost: a Music Assistant on another host cannot fetch the test signal (use --lan)."
+    fi
     ;;
   restart)
     docker restart "$HA" >/dev/null && wait_http && echo "dev HA restarted"
@@ -145,7 +188,7 @@ case "$cmd" in
     rmdir "$DEV" 2>/dev/null || true
     ;;
   *)
-    sed -n '2,12p' "$0"
+    sed -n '2,17p' "$0"
     exit 1
     ;;
 esac

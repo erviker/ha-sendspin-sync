@@ -15,16 +15,19 @@ from aiohttp import web
 
 from homeassistant.components import websocket_api
 from homeassistant.components.frontend import add_extra_js_url
-from homeassistant.components.http import HomeAssistantView, StaticPathConfig
+from homeassistant.components.http import KEY_AUTHENTICATED, HomeAssistantView, StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, Unauthorized, UnknownUser
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import instance_id
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.network import NoURLAvailableError, get_url
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
@@ -32,6 +35,7 @@ from .const import (
     CARD_FILE,
     CONF_SIGNAL_BASE_URL,
     CONF_TOKEN,
+    CONF_TOKEN_CREATED,
     CONF_URL,
     DOMAIN,
     SERVICE_REFRESH,
@@ -45,6 +49,7 @@ from .const import (
 from .coordinator import SendspinSyncCoordinator
 from .number import delay_unique_id
 from .core import signals
+from .core.auth import TOKEN_NAME, insecure_url, revoke_own_token, token_name
 from .core.ma_client import MaClient, MaError
 from .core.session import SIGNAL_PATH, SessionError, SessionManager
 
@@ -79,6 +84,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     add_extra_js_url(hass, f"{STATIC_URL}/{CARD_FILE}?v={VERSION}-{tag}")
     hass.http.register_view(SignalView())
     websocket_api.async_register_command(hass, ws_state)
+    websocket_api.async_register_command(hass, ws_keepalive)
     websocket_api.async_register_command(hass, ws_measurements)
     websocket_api.async_register_command(hass, ws_save_measurement)
     websocket_api.async_register_command(hass, ws_delete_measurement)
@@ -99,11 +105,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: SendspinSyncConfigEntry)
     client = MaClient(async_get_clientsession(hass), entry.data[CONF_URL], entry.data[CONF_TOKEN])
     coordinator = SendspinSyncCoordinator(hass, entry, client)
     await coordinator.async_config_entry_first_refresh()
-    sessions = SessionManager(client, signal_base_url(hass, entry))
+
+    async def prepare_signal(name: str) -> None:
+        await ensure_signal(hass, name)
+
+    sessions = SessionManager(client, signal_base_url(hass, entry), prepare_signal=prepare_signal)
     entry.runtime_data = RuntimeData(client, coordinator, sessions)
-    entry.async_create_background_task(
-        hass, get_signal(hass, DEFAULT_MEASURE_SIGNAL), "sendspin_sync signal"
-    )
+    _update_insecure_issue(hass, entry)
+
+    async def _prerender(_hass: HomeAssistant) -> None:
+        # once per integration version (cached on disk), a few MB, after startup
+        if not await hass.async_add_executor_job(signal_path(hass, DEFAULT_MEASURE_SIGNAL).is_file):
+            entry.async_create_background_task(
+                hass, ensure_signal(hass, DEFAULT_MEASURE_SIGNAL), "sendspin_sync signal"
+            )
+
+    entry.async_on_unload(async_at_started(hass, _prerender))
 
     async def _restore_on_stop(_event: Any) -> None:
         await _safe_stop(sessions)
@@ -134,6 +151,25 @@ async def _options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
     await hass.config_entries.async_reload(entry.entry_id)
 
 
+def _update_insecure_issue(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Repair issue while the admin token travels to MA over plain HTTP."""
+    url = entry.data[CONF_URL]
+    if not insecure_url(url):
+        ir.async_delete_issue(hass, DOMAIN, "insecure_connection")
+        return
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        "insecure_connection",
+        is_fixable=False,
+        is_persistent=False,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key="insecure_connection",
+        translation_placeholders={"url": url},
+        learn_more_url="https://github.com/erviker/ha-sendspin-sync#security",
+    )
+
+
 async def async_remove_config_entry_device(
     hass: HomeAssistant, entry: SendspinSyncConfigEntry, device: dr.DeviceEntry
 ) -> bool:
@@ -158,15 +194,31 @@ async def async_unload_entry(hass: HomeAssistant, entry: SendspinSyncConfigEntry
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
 
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Best effort: revoke the MA token if this integration created it."""
+    ir.async_delete_issue(hass, DOMAIN, "insecure_connection")
+    name = token_name(await instance_id.async_get(hass))
+    try:
+        revoked = await revoke_own_token(
+            async_get_clientsession(hass),
+            entry.data[CONF_URL],
+            entry.data[CONF_TOKEN],
+            entry.data.get(CONF_TOKEN_CREATED),  # None: entry from 0.3.2 or older
+            (name, TOKEN_NAME),
+        )
+    except Exception:  # noqa: BLE001 - removal must never fail on this
+        _LOGGER.debug("Could not revoke the Music Assistant token", exc_info=False)
+        return
+    if revoked:
+        _LOGGER.info("Revoked the Music Assistant token of the removed entry")
+
+
 # --- test signal -------------------------------------------------------------
-
-
-_SIGNAL_CACHE: dict[str, tuple[bytes, str]] = {}
-_SIGNAL_LOCK = asyncio.Lock()
 
 
 MEASURE_SIGNALS = ("musical", "soft", "noise")
 DEFAULT_MEASURE_SIGNAL = "musical"
+_SIGNAL_LOCKS: dict[str, asyncio.Lock] = {}
 
 
 def signal_tag(name: str) -> str:
@@ -181,32 +233,64 @@ def signal_tag(name: str) -> str:
     return hashlib.sha1(f"{VERSION}-{name}-{npv}".encode()).hexdigest()[:12]
 
 
-async def get_signal(hass: HomeAssistant, name: str) -> tuple[bytes, str]:
-    """Rendered signal and its tag (rendered once, in the executor)."""
-    async with _SIGNAL_LOCK:
-        if name not in _SIGNAL_CACHE:
-            data = await hass.async_add_executor_job(signals.render, name)
-            _SIGNAL_CACHE[name] = (data, signal_tag(name))
-        return _SIGNAL_CACHE[name]
+def signal_path(hass: HomeAssistant, name: str) -> Path:
+    """Rendered signal on disk (``.cache`` is regenerable, not backed up)."""
+    return Path(hass.config.path(".cache", DOMAIN, f"{name}-{signal_tag(name)}.wav"))
+
+
+def _render_signal_file(name: str, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for old in path.parent.glob(f"{name}-*.wav"):
+        if old != path:
+            old.unlink(missing_ok=True)
+    signals.render_to_file(name, path)
+
+
+async def ensure_signal(hass: HomeAssistant, name: str) -> Path:
+    """Render a signal to disk once (streamed, a few MB of memory)."""
+    path = signal_path(hass, name)
+    lock = _SIGNAL_LOCKS.setdefault(name, asyncio.Lock())
+    async with lock:
+        if not await hass.async_add_executor_job(path.is_file):
+            await hass.async_add_executor_job(_render_signal_file, name, path)
+    return path
 
 
 class SignalView(HomeAssistantView):
-    """Serves the deterministic test signals. No auth: MA fetches them."""
+    """Serves the deterministic test signals.
+
+    Without HA authentication only to the running session's signal URL: MA
+    fetches ``…/<signal>.wav?s=<session token>``. The card fetches with its
+    Home Assistant credentials.
+    """
 
     url = SIGNAL_PATH + "{name}"
     name = "api:sendspin_sync:signal"
     requires_auth = False
 
-    async def get(self, request: web.Request, name: str) -> web.Response:
+    async def get(self, request: web.Request, name: str) -> web.StreamResponse:
+        hass: HomeAssistant = request.app["hass"]
         base = name.removesuffix(".wav")
         if not name.endswith(".wav") or base not in signals.SIGNALS:
             return web.Response(status=404)
-        data, _tag = await get_signal(request.app["hass"], base)
-        return web.Response(
-            body=data,
-            content_type="audio/wav",
-            # the browser asks for ?v=<content tag>, so it can cache forever
-            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        authenticated = bool(request.get(KEY_AUTHENTICATED))
+        if not authenticated:
+            try:
+                allowed = _runtime(hass).sessions.signal_allowed(base, request.query.get("s"))
+            except HomeAssistantError:
+                allowed = False
+            if not allowed:
+                return web.Response(status=401)
+        path = await ensure_signal(hass, base)
+        return web.FileResponse(
+            path,
+            headers={
+                "Content-Type": "audio/wav",
+                # the card asks for ?v=<content tag>, so it can cache forever
+                "Cache-Control": "private, max-age=31536000, immutable"
+                if authenticated
+                else "no-store",
+            },
         )
 
 
@@ -328,7 +412,7 @@ async def ws_delete_measurement(hass: HomeAssistant, connection: websocket_api.A
 # --- websocket ---------------------------------------------------------------
 
 
-def _state_payload(hass: HomeAssistant, rt: RuntimeData) -> dict[str, Any]:
+def _state_payload(hass: HomeAssistant, rt: RuntimeData, is_admin: bool = True) -> dict[str, Any]:
     registry = er.async_get(hass)
     data = rt.coordinator.data
     groups = []
@@ -372,12 +456,16 @@ def _state_payload(hass: HomeAssistant, rt: RuntimeData) -> dict[str, Any]:
             }
         )
     session = rt.sessions.session
+    report = rt.sessions.last_report
+    if report is not None and not is_admin:
+        # restore warnings carry MA error text: administrators only
+        report = {"restored": report.get("restored"), "warnings": [], "warning_count": len(report.get("warnings") or [])}
     return {
         "configured": True,
         "last_update_success": rt.coordinator.last_update_success,
         "groups": groups,
         "session": session.as_dict() if session else None,
-        "last_report": rt.sessions.last_report,
+        "last_report": report,
         "signals": {
             name: {
                 "url": f"{SIGNAL_PATH}{name}.wav?v={signal_tag(name)}",
@@ -399,13 +487,45 @@ async def ws_state(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
     except HomeAssistantError:
         connection.send_result(msg["id"], {"configured": False, "groups": [], "session": None})
         return
-    if msg["refresh"]:
-        await rt.coordinator.async_refresh()
-    rt.sessions.touch()
-    connection.send_result(msg["id"], _state_payload(hass, rt))
+    is_admin = connection.user.is_admin
+    if msg["refresh"] and is_admin:
+        # debounced: many open cards cannot hammer MA
+        await rt.coordinator.async_request_refresh()
+    # a passive read never extends a calibration session (see ws_keepalive)
+    connection.send_result(msg["id"], _state_payload(hass, rt, is_admin))
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "sendspin_sync/keepalive", vol.Required("token"): str}
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_keepalive(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Keep the running session alive; only its starter knows the token."""
+    try:
+        alive = _runtime(hass).sessions.keepalive(msg["token"])
+    except HomeAssistantError:
+        alive = False
+    connection.send_result(msg["id"], {"alive": alive})
 
 
 # --- services ----------------------------------------------------------------
+
+
+async def _require_admin(hass: HomeAssistant, call: ServiceCall) -> None:
+    """Same rule as HA's admin services: users must be admins, automations
+    and scripts without a user (context.user_id None) may call.
+
+    ``async_register_admin_service`` cannot return responses before HA
+    2025.x, and hacs.json allows 2025.1, so the check is explicit.
+    """
+    if call.context.user_id is None:
+        return
+    user = await hass.auth.async_get_user(call.context.user_id)
+    if user is None:
+        raise UnknownUser(context=call.context)
+    if not user.is_admin:
+        raise Unauthorized(context=call.context)
 
 
 def _register_services(hass: HomeAssistant) -> None:
@@ -421,9 +541,10 @@ def _register_services(hass: HomeAssistant) -> None:
         return {"session": result.as_dict() if result else None}
 
     async def start(call: ServiceCall) -> ServiceResponse:
+        await _require_admin(hass, call)
         rt = _runtime(hass)
         signal = call.data.get("signal", DEFAULT_MEASURE_SIGNAL)
-        return await run(
+        result = await run(
             rt.sessions.start(
                 call.data["group_id"],
                 None if signal == "none" else signal,
@@ -431,23 +552,31 @@ def _register_services(hass: HomeAssistant) -> None:
                 call.data.get("solo"),
             )
         )
+        if (session := rt.sessions.session) is not None:
+            # only the caller that started the session can keep it alive
+            result["keepalive_token"] = session.keepalive_token
+        return result
 
     async def solo(call: ServiceCall) -> ServiceResponse:
+        await _require_admin(hass, call)
         rt = _runtime(hass)
         return await run(rt.sessions.solo(call.data.get("group_id"), call.data.get("player_id")))
 
     async def volume(call: ServiceCall) -> ServiceResponse:
+        await _require_admin(hass, call)
         rt = _runtime(hass)
         return await run(rt.sessions.set_volume(call.data.get("group_id"), call.data["volume"]))
 
     async def stop(call: ServiceCall) -> ServiceResponse:
+        await _require_admin(hass, call)
         rt = _runtime(hass)
         result = await run(rt.sessions.stop(call.data.get("group_id")))
         await rt.coordinator.async_request_refresh()
         return result
 
     async def refresh(call: ServiceCall) -> None:
-        await _runtime(hass).coordinator.async_refresh()
+        await _require_admin(hass, call)
+        await _runtime(hass).coordinator.async_request_refresh()
 
     volume_schema = vol.All(vol.Coerce(int), vol.Range(min=0, max=100))
     hass.services.async_register(

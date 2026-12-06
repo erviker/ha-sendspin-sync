@@ -8,7 +8,7 @@ your own machine.
 Requirements: Docker, Node 22+, Python 3.13+ (numpy for the signal tests).
 
 ```sh
-make dev            # dev HA on http://localhost:8123 (user dev / dev-dev-dev), fake Music Assistant
+make dev            # dev HA on http://localhost:8123 (user dev, new random password printed), fake Music Assistant
 make dev-restart    # after Python changes (a container restart takes seconds)
 make dev-logs
 make dev-down       # stop; make dev-reset also deletes .dev/
@@ -19,7 +19,9 @@ make dev-down       # stop; make dev-reset also deletes .dev/
 `custom_components/sendspin_sync` bind-mounted read-only from the repo. The first
 start onboards a `dev` user, connects the integration to the fake Music Assistant
 (`tests/fake_ma.py`, two sync groups, three players) and adds a "Sendspin dev"
-dashboard with the card.
+dashboard with the card. Onboarding runs before the port is published, the port is
+bound to 127.0.0.1, and every `up` sets a new random password for `dev` and prints
+it. `DEV_DIR`, `DEV_PREFIX` and `DEV_PORT` run a second, independent dev HA.
 
 **Card changes need no restart:** the card is served without cache headers and its
 URL carries the integration version plus a hash of the frontend files, and the card
@@ -29,7 +31,8 @@ loads `sync-math.js` with the same query. Edit, then hard-refresh the browser
 ### Real Music Assistant
 
 ```sh
-make dev-real       # dev HA bound to all interfaces
+make dev-real       # dev HA for the real Music Assistant, still bound to localhost
+scripts/dev.sh up real --lan   # bound to all interfaces (or DEV_LAN=1), so MA on another host can fetch the signal
 ```
 
 Then add the integration in the dev HA with *Log in with Music Assistant*.

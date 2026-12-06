@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.3
+
+### Security
+
+Fixes from a security review. Update recommended.
+
+- **Token leak through error messages:** the Music Assistant client no longer follows HTTP redirects (aiohttp would resend the `Authorization` header to the new location), treats a 3xx answer as an error, and never puts `repr()` of a transport error into a message. Before, a redirect loop put the bearer token into the coordinator error log, service errors and the session restore report. Error bodies that echo the token are redacted.
+- **Queue safety:** the group queue is read page by page (it was cut at 500 items, so a restore could truncate a long queue and stop playback). Restore removes only this session's test signal, by id; the queue is only cleared and rebuilt when that gives exactly the same items back, otherwise it is left alone with a warning. Changes made to the queue during a session are kept. Queues over 2000 items are never listed or rebuilt. A finished queue that could not be rebuilt exactly is not used for a test signal at all.
+- **Plain HTTP warning:** the setup warns when the Music Assistant URL is `http://` to a host other than localhost or the Music Assistant add-on, and a repair issue stays open while it is. The README documents what the token can do (verified against the Music Assistant 2.10.15 source: player settings need the `config.players.write` scope, only the admin and internal service roles have it).
+- **Calibration sessions** are kept alive only by the card that started them (a `keepalive_token` returned by `start_session`, sent with the new `sendspin_sync/keepalive` WebSocket command). Reading the state no longer extends a session, so a forgotten dashboard can no longer keep a test signal playing.
+- `start_session`, `solo`, `set_volume`, `stop_session` and `refresh` require a Home Assistant administrator (automations and scripts may still call them).
+- Removing the integration revokes the Music Assistant token if the integration created it (best effort; entries from 0.3.2 and older only when the token carries the integration's name).
+- **Test signal endpoint:** without Home Assistant credentials it only serves the running session's signal, by a random per-session token in the URL. Signals are rendered block by block straight to `.cache/sendspin_sync/` on disk, once per version (a few MB of memory instead of 370-610 MB peaks) and no longer at every setup.
+- A login code that reaches the callback for an unknown or expired request is revoked in Music Assistant (best effort, rate limited, only towards the configured Music Assistant).
+- Tokens are named per Home Assistant instance (*Home Assistant - Sendspin Sync (xxxxxxxx)*); cleanup only revokes this instance's tokens, and the old shared name only when it is the token being replaced.
+- `sendspin_sync/state`: refresh is admin only and debounced, and non-admin users get no Music Assistant error text in the restore report.
+- Dev and CI: `scripts/dev.sh` binds to localhost unless `--lan`, sets a random password at every `up` and onboards before publishing the port; workflows run with `contents: read` and actions pinned to commit SHAs (Dependabot keeps them current); `release-prod.sh` validates `HA_CONFIG_DIR`, uploads to a `mktemp` dir and rolls back if `ha core check` fails; `card-e2e.sh` passes values as arguments.
+
+### Other changes
+
+- `numpy` is declared in the manifest (Home Assistant OS and Container already ship it).
+- The test sounds are generated differently (same spectra and levels; new seed for *Soft*), so the card downloads them once more.
+- Music Assistant users with the internal *service* role are accepted besides *admin*.
+
 ## 0.3.2
 
 - New icon: two speakers whose sound meets on one shared timeline mark. The source is `assets/brand/icon.svg`, rendered with `scripts/render-icon.sh` (Home Assistant 2026.3 or later shows icons from the integration's `brand/` folder).

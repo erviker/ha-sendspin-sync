@@ -11,6 +11,10 @@
           "url": "Fylles ut fra Music Assistant-integrasjonen hvis den finnes, f.eks. http://localhost:8095. Den trenger ikke virke i nettleseren din."
         }
       },
+      "insecure": {
+        "title": "Ukryptert tilkobling",
+        "description": "Home Assistant når Music Assistant på {url} over vanlig HTTP. Music Assistant-tokenet integrasjonen bruker har administratorrettigheter, og hver forespørsel sender det i klartekst: alle som kan se nettverkstrafikken mellom Home Assistant og Music Assistant, kan overta det.\n\nBruk en HTTPS-adresse (for eksempel via en omvendt proxy) hvis trafikken går over et nettverk du ikke stoler helt på. Vanlig HTTP er greit for Music Assistant-tillegget og for en server på samme maskin. Send inn for å fortsette likevel."
+      },
       "method": {
         "title": "Logg inn",
         "description": "Sendspin Sync trenger et token for en administrator i Music Assistant.",
@@ -155,6 +159,10 @@
     "delay_unsupported": {
       "title": "Noen Sendspin-spillere mangler synkforsinkelse",
       "description": "Disse spillerne er tilkoblet, men Music Assistant tilbyr ikke synkforsinkelse for dem: {players}. Oppdater Sendspin-klienten på enheten (den må støtte utgangsforsinkelse) og Music Assistant. Forsinkelsesentitetene er utilgjengelige til da."
+    },
+    "insecure_connection": {
+      "title": "Music Assistant-token sendes over vanlig HTTP",
+      "description": "Sendspin Sync snakker med Music Assistant på {url} over ukryptert HTTP og sender administratortokenet for Music Assistant med hver forespørsel. Alle som kan se den nettverkstrafikken, kan overta Music Assistant.\n\nHvis tilkoblingen går over et nettverk du ikke stoler helt på, bytt til en HTTPS-adresse: åpne integrasjonen, velg Rekonfigurer og skriv inn https://-adressen. Advarselen vises ikke for Music Assistant-tillegget eller en server på samme maskin."
     }
   }
 }

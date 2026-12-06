@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+import time
 from collections.abc import Mapping
 from typing import Any
 
@@ -26,6 +27,7 @@ from homeassistant.config_entries import (
     OptionsFlow,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import instance_id
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.selector import (
@@ -41,6 +43,7 @@ from .const import (
     CONF_SCAN_INTERVAL,
     CONF_SIGNAL_BASE_URL,
     CONF_TOKEN,
+    CONF_TOKEN_CREATED,
     CONF_URL,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_URL,
@@ -50,12 +53,19 @@ from .const import (
 )
 from .core.auth import (
     CALLBACK_PATH,
+    TOKEN_NAME,
+    WRITE_ROLES,
     NotAdminError,
     callback_url,
     exchange_code,
+    insecure_url,
+    jwt_claims,
     login_url,
     redirect_category,
+    revoke_login_code,
+    revoke_own_token,
     server_info,
+    token_name,
 )
 from .core.ma_client import MaAuthError, MaClient, MaConnectionError, MaError
 
@@ -66,7 +76,13 @@ CONF_MA_BROWSER_URL = "ma_browser_url"
 CONF_HA_URL = "ha_url"
 CONF_CODE = "code"
 PENDING_KEY = f"{DOMAIN}_pending_logins"
+RECENT_KEY = f"{DOMAIN}_recent_logins"
+REVOKE_KEY = f"{DOMAIN}_orphan_revokes"
 VIEW_KEY = f"{DOMAIN}_auth_view"
+RECENT_TTL_S = 3600
+# unauthenticated endpoint: bound how often it makes HA talk to MA
+REVOKE_LIMIT = 10
+REVOKE_WINDOW_S = 600
 
 
 def suggested_url(hass: HomeAssistant) -> str:
@@ -121,7 +137,7 @@ async def validate(hass: HomeAssistant, url: str, token: str) -> str | None:
     except MaError:
         _LOGGER.exception("Unexpected Music Assistant response")
         return "unknown"
-    if (me or {}).get("role") not in (None, "admin"):
+    if (me or {}).get("role") not in (None, *WRITE_ROLES):
         return "not_admin"
     return None
 
@@ -138,8 +154,10 @@ class MaLoginCallbackView(HomeAssistantView):
         state = request.query.get("state", "")
         code = request.query.get("code", "")
         pending = hass.data.get(PENDING_KEY, {})
-        flow_id = pending.pop(state, None) if state and code else None
+        flow_id, _url = pending.pop(state, (None, None)) if state and code else (None, None)
         if flow_id is None:
+            if code:
+                _revoke_orphan_code(hass, state, code)
             return web.Response(
                 status=400,
                 content_type="text/html",
@@ -161,6 +179,60 @@ def _ensure_view(hass: HomeAssistant) -> None:
         hass.http.register_view(MaLoginCallbackView())
         hass.data[VIEW_KEY] = True
     hass.data.setdefault(PENDING_KEY, {})
+    hass.data.setdefault(RECENT_KEY, {})
+
+
+@callback
+def _forget_state(hass: HomeAssistant, state: str | None) -> None:
+    """A login request ends: remember its MA URL for a late callback."""
+    if not state:
+        return
+    pending = hass.data.get(PENDING_KEY, {})
+    _flow_id, url = pending.pop(state, (None, None))
+    if url:
+        recent = hass.data.setdefault(RECENT_KEY, {})
+        now = time.monotonic()
+        for key in [k for k, (_u, exp) in recent.items() if exp < now]:
+            del recent[key]
+        recent[state] = (url, now + RECENT_TTL_S)
+
+
+@callback
+def _revoke_orphan_code(hass: HomeAssistant, state: str, code: str) -> None:
+    """A login code for an unknown or expired request: end that MA login session.
+
+    The code is only ever sent to an MA URL an administrator entered (the
+    expired request's, the configured entry's or a pending login's), never to
+    anything taken from the request. Attempts are rate limited.
+
+    Binding the state to the initiating browser with a cookie was considered
+    and left out: the companion apps open the MA login in an external browser
+    or custom tab that does not share cookies with the app's web view, so the
+    callback would arrive without the cookie and legitimate logins would fail.
+    The state is a 256-bit one-time secret instead.
+    """
+    if not jwt_claims(code).get("jti"):
+        return
+    url = None
+    recent = hass.data.get(RECENT_KEY, {})
+    if state in recent and recent[state][1] >= time.monotonic():
+        url = recent.pop(state)[0]
+    if url is None:
+        url = next((str(e.data["url"]) for e in hass.config_entries.async_entries(DOMAIN)), None)
+    if url is None:
+        url = next((u for _f, u in hass.data.get(PENDING_KEY, {}).values() if u), None)
+    if url is None:
+        return
+    now = time.monotonic()
+    attempts = [t for t in hass.data.get(REVOKE_KEY, []) if now - t < REVOKE_WINDOW_S]
+    if len(attempts) >= REVOKE_LIMIT:
+        hass.data[REVOKE_KEY] = attempts
+        return
+    hass.data[REVOKE_KEY] = [*attempts, now]
+    hass.async_create_background_task(
+        revoke_login_code(async_get_clientsession(hass), url, code),
+        "sendspin_sync revoke orphaned login",
+    )
 
 
 def _token_selector() -> TextSelector:
@@ -190,6 +262,8 @@ class SendspinSyncConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["base"] = "cannot_connect"
             else:
                 self._url = url
+                if insecure_url(url):
+                    return await self.async_step_insecure()
                 return await self.async_step_method()
         default = (user_input or {}).get(CONF_URL) or self._current_url() or suggested_url(self.hass)
         return self.async_show_form(
@@ -220,6 +294,16 @@ class SendspinSyncConfigFlow(ConfigFlow, domain=DOMAIN):
             return self._get_reconfigure_entry().data[CONF_URL]
         return None
 
+    async def async_step_insecure(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Plain HTTP to a host on the network: the admin token is sent in clear text."""
+        if user_input is not None:
+            return await self.async_step_method()
+        return self.async_show_form(
+            step_id="insecure",
+            data_schema=vol.Schema({}),
+            description_placeholders={"url": self._url or ""},
+        )
+
     async def async_step_method(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         return self.async_show_menu(step_id="method", menu_options=["login", "manual"])
 
@@ -235,8 +319,9 @@ class SendspinSyncConfigFlow(ConfigFlow, domain=DOMAIN):
             ma_browser = user_input[CONF_MA_BROWSER_URL].rstrip("/")
             ha_url = user_input[CONF_HA_URL].rstrip("/")
             _ensure_view(self.hass)
+            _forget_state(self.hass, self._state)
             self._state = secrets.token_urlsafe(32)
-            self.hass.data[PENDING_KEY][self._state] = self.flow_id
+            self.hass.data[PENDING_KEY][self._state] = (self.flow_id, self._url)
             return_url = callback_url(ha_url, self._state)
             _LOGGER.debug(
                 "MA login return URL %s is %s for MA",
@@ -271,8 +356,15 @@ class SendspinSyncConfigFlow(ConfigFlow, domain=DOMAIN):
         if not self._code or not self._url:
             self._login_errors = {"base": "login_failed"}
             return await self.async_step_login()
+        previous = self._previous_entry()
         try:
-            result = await exchange_code(async_get_clientsession(self.hass), self._url, self._code)
+            result = await exchange_code(
+                async_get_clientsession(self.hass),
+                self._url,
+                self._code,
+                name=await self._token_name(),
+                previous_token_id=jwt_claims(previous.data[CONF_TOKEN]).get("jti") if previous else None,
+            )
         except NotAdminError:
             self._login_errors = {"base": "not_admin"}
             return await self.async_step_login()
@@ -287,7 +379,7 @@ class SendspinSyncConfigFlow(ConfigFlow, domain=DOMAIN):
             self._code = None
         for warning in result.warnings:
             _LOGGER.warning("Music Assistant token cleanup: %s", warning)
-        return await self._finish(result.token)
+        return await self._finish(result.token, result.created)
 
     # --- manual token -------------------------------------------------------
 
@@ -296,7 +388,7 @@ class SendspinSyncConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             error = await validate(self.hass, self._url or "", user_input[CONF_TOKEN])
             if error is None:
-                return await self._finish(user_input[CONF_TOKEN])
+                return await self._finish(user_input[CONF_TOKEN], False)
             errors["base"] = error
         return self.async_show_form(
             step_id="manual",
@@ -306,20 +398,42 @@ class SendspinSyncConfigFlow(ConfigFlow, domain=DOMAIN):
 
     # --- common -------------------------------------------------------------
 
-    async def _finish(self, token: str) -> ConfigFlowResult:
-        data = {CONF_URL: self._url, CONF_TOKEN: token}
+    def _previous_entry(self) -> ConfigEntry | None:
         if self.source == SOURCE_REAUTH:
-            return self.async_update_reload_and_abort(self._get_reauth_entry(), data_updates=data)
+            return self._get_reauth_entry()
         if self.source == SOURCE_RECONFIGURE:
-            return self.async_update_reload_and_abort(
-                self._get_reconfigure_entry(), data_updates=data
+            return self._get_reconfigure_entry()
+        return None
+
+    async def _token_name(self) -> str:
+        return token_name(await instance_id.async_get(self.hass))
+
+    async def _finish(self, token: str, created: bool) -> ConfigFlowResult:
+        data = {CONF_URL: self._url, CONF_TOKEN: token, CONF_TOKEN_CREATED: created}
+        previous = self._previous_entry()
+        if previous is None:
+            return self.async_create_entry(title="Sendspin Sync", data=data)
+        old = dict(previous.data)
+        result = self.async_update_reload_and_abort(previous, data_updates=data)
+        if old.get(CONF_TOKEN) not in (None, token):
+            # best effort, after the entry switched: the replaced token, if we
+            # created it (it may already be expired or revoked)
+            names = (await self._token_name(), TOKEN_NAME)
+            self.hass.async_create_background_task(
+                revoke_own_token(
+                    async_get_clientsession(self.hass),
+                    old[CONF_URL],
+                    old[CONF_TOKEN],
+                    old.get(CONF_TOKEN_CREATED),
+                    names,
+                ),
+                "sendspin_sync revoke replaced token",
             )
-        return self.async_create_entry(title="Sendspin Sync", data=data)
+        return result
 
     @callback
     def async_remove(self) -> None:
-        if self._state:
-            self.hass.data.get(PENDING_KEY, {}).pop(self._state, None)
+        _forget_state(self.hass, self._state)
 
     @staticmethod
     @callback

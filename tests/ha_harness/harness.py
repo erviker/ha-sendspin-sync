@@ -55,6 +55,41 @@ async def browser_login(hass, http: ClientSession, flow: dict, code: str) -> dic
     return await hass.config_entries.flow.async_configure(flow["flow_id"])
 
 
+async def ha_token(hass, name: str, admin: bool) -> str:
+    from homeassistant.auth.models import TOKEN_TYPE_LONG_LIVED_ACCESS_TOKEN
+
+    user = await hass.auth.async_create_user(name, group_ids=["system-admin" if admin else "system-users"])
+    refresh = await hass.auth.async_create_refresh_token(
+        user, client_name=f"harness {name}", token_type=TOKEN_TYPE_LONG_LIVED_ACCESS_TOKEN
+    )
+    return hass.auth.async_create_access_token(refresh)
+
+
+class Ws:
+    """Minimal Home Assistant websocket client."""
+
+    def __init__(self, http: ClientSession, token: str) -> None:
+        self.http, self.token, self.ws, self.ids = http, token, None, 0
+
+    async def __aenter__(self):
+        self.ws = await self.http.ws_connect(f"{HA_URL}/api/websocket")
+        await self.ws.receive_json()
+        await self.ws.send_json({"type": "auth", "access_token": self.token})
+        assert (await self.ws.receive_json())["type"] == "auth_ok"
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.ws.close()
+
+    async def call(self, msg: dict) -> dict:
+        self.ids += 1
+        await self.ws.send_json({"id": self.ids, **msg})
+        while True:
+            reply = await self.ws.receive_json()
+            if reply.get("id") == self.ids and reply.get("type") == "result":
+                return reply
+
+
 async def main() -> int:
     from homeassistant import bootstrap
     from homeassistant.runner import RuntimeConfig
@@ -72,7 +107,8 @@ async def main() -> int:
     fake = FakeMa()
     runner = web.AppRunner(fake.app())
     await runner.setup()
-    await web.TCPSite(runner, "127.0.0.1", MA_PORT).start()
+    # also on the container address: a non-loopback http URL for the insecure checks
+    await web.TCPSite(runner, "0.0.0.0", MA_PORT).start()
     hass = await bootstrap.async_setup_hass(RuntimeConfig(config_dir=str(config), skip_pip=True))
     await hass.async_start()
     await hass.async_block_till_done()
@@ -112,6 +148,11 @@ async def main() -> int:
         token = entry.data["token"]
         check(token in fake.tokens and fake.tokens[token]["is_long_lived"], "stored token is long-lived")
         check(code not in fake.tokens, "login session token revoked")
+        from homeassistant.helpers import instance_id
+        from custom_components.sendspin_sync.core.auth import TOKEN_NAME, token_name
+        iid = await instance_id.async_get(hass)
+        check(fake.tokens[token]["name"] == token_name(iid) != TOKEN_NAME, f"per-instance token name {fake.tokens[token]['name']}")
+        check(entry.data.get("token_created") is True, "created flag stored")
         check(entry.state.value == "loaded", f"entry {entry.state}")
         check(hass.states.get("number.office_sync_delay").state == "200", "entities after login")
 
@@ -143,30 +184,131 @@ async def main() -> int:
         await hass.async_block_till_done()
         entry = hass.config_entries.async_entries("sendspin_sync")[0]
         check(entry.data["token"] == manual and entry.state.value == "loaded", "manual token stored and loaded")
+        check(entry.data.get("token_created") is False, "manual token flagged as not ours")
+
+        # --- plain http to a LAN host: warning step and repair issue -----------
+        import socket
+        from homeassistant.helpers import issue_registry as ir
+        lan_ip = socket.gethostbyname(socket.gethostname())
+        lan_url = f"http://{lan_ip}:{MA_PORT}"
+        check(not ir.async_get(hass).async_get_issue("sendspin_sync", "insecure_connection"), "no insecure issue for loopback")
+        if lan_ip.startswith("127."):
+            print("SKIP insecure checks: no non-loopback address")
+        else:
+            f = await flows.async_init("sendspin_sync", context={"source": "reconfigure", "entry_id": entry.entry_id})
+            f = await flows.async_configure(f["flow_id"], {"url": lan_url})
+            check(f["type"] == "form" and f["step_id"] == "insecure", f"insecure warning step ({f.get('step_id')})")
+            f = await flows.async_configure(f["flow_id"], {})
+            check(f["type"] == "menu", "warning acknowledged -> method menu")
+            f = await flows.async_configure(f["flow_id"], {"next_step_id": "manual"})
+            f = await flows.async_configure(f["flow_id"], {"token": manual})
+            await hass.async_block_till_done()
+            check(bool(ir.async_get(hass).async_get_issue("sendspin_sync", "insecure_connection")), "repair issue for http LAN URL")
+            f = await flows.async_init("sendspin_sync", context={"source": "reconfigure", "entry_id": entry.entry_id})
+            f = await flows.async_configure(f["flow_id"], {"url": MA_URL})
+            check(f["type"] == "menu", "loopback URL: no warning step")
+            f = await flows.async_configure(f["flow_id"], {"next_step_id": "manual"})
+            f = await flows.async_configure(f["flow_id"], {"token": manual})
+            await hass.async_block_till_done()
+            check(not ir.async_get(hass).async_get_issue("sendspin_sync", "insecure_connection"), "repair issue cleared")
+        entry = hass.config_entries.async_entries("sendspin_sync")[0]
+
+        # --- L4: a late login callback revokes its orphaned login code ----------
+        orphan = fake.add_token("admin", long_lived=False, name="login")
+        async with http.get(f"{HA_URL}/api/sendspin_sync/auth/callback?state=expired&code={orphan}") as resp:
+            check(resp.status == 400, f"unknown state rejected ({resp.status})")
+        await hass.async_block_till_done()
+        check(orphan not in fake.tokens, "orphaned login code revoked")
+        keep = fake.add_token("admin", long_lived=True, name="someone's token")
+        async with http.get(f"{HA_URL}/api/sendspin_sync/auth/callback?state=expired&code={keep}") as resp:
+            pass
+        await hass.async_block_till_done()
+        check(keep in fake.tokens, "long-lived code never revoked by the callback")
 
         # --- stale device removal --------------------------------------------
         from homeassistant.helpers import device_registry as dr
         from custom_components.sendspin_sync import async_remove_config_entry_device
         devreg = dr.async_get(hass)
         gone = devreg.async_get_or_create(config_entry_id=entry.entry_id, identifiers={("sendspin_sync", "gone-player")})
-        live = devreg.async_get_device_by_identifier(("sendspin_sync", "ss_kitchen"), entry.entry_id)
+        live = devreg.async_get_device(identifiers={("sendspin_sync", "ss_kitchen")})
         check(await async_remove_config_entry_device(hass, entry, gone) is True, "stale device removable")
         check(live is not None and await async_remove_config_entry_device(hass, entry, live) is False, "live device protected")
 
         # --- services, signal and card ----------------------------------------
+        from homeassistant.core import Context
+        from homeassistant.exceptions import Unauthorized
+        admin_token = await ha_token(hass, "harness-admin", True)
+        viewer_token = await ha_token(hass, "harness-viewer", False)
+        viewer = next(u for u in await hass.auth.async_get_users() if u.name == "harness-viewer")
+        admin = next(u for u in await hass.auth.async_get_users() if u.name == "harness-admin")
+
+        # L1: non-admin users cannot run the session services
+        for service, data in (("start_session", {"group_id": "syncgroup_one", "signal": "none"}),
+                              ("solo", {}), ("set_volume", {"volume": 5}), ("stop_session", {}), ("refresh", {})):
+            try:
+                await hass.services.async_call("sendspin_sync", service, data, blocking=True,
+                                               context=Context(user_id=viewer.id))
+                check(False, f"non-admin {service} rejected")
+            except Unauthorized:
+                check(True, f"non-admin {service} rejected")
+        check(entry.runtime_data.sessions.session is None, "no session after rejected calls")
+
         fake.add_queue("syncgroup_one", ["lib://a", "lib://b"], current=0, state="playing", elapsed=12)
-        await hass.services.async_call("sendspin_sync", "start_session",
-                                       {"group_id": "syncgroup_one", "signal": "chirp", "volume": 20}, blocking=True)
+        r = await hass.services.async_call("sendspin_sync", "start_session",
+                                           {"group_id": "syncgroup_one", "signal": "chirp", "volume": 20},
+                                           blocking=True, return_response=True, context=Context(user_id=admin.id))
+        keepalive = r.get("keepalive_token")
+        check(bool(keepalive) and keepalive not in str(r["session"]), "start returns the keepalive token to its caller")
         url = [a["media"] for c, a in fake.calls if c == "player_queues/play_media"][0]
+        signal_dir = Path(hass.config.path(".cache", "sendspin_sync"))
+        cached = lambda pattern: hass.async_add_executor_job(lambda: list(signal_dir.glob(pattern)))
+        check(bool(await cached("chirp-*.wav")), "signal rendered to the cache dir before play")
         async with http.get(url) as resp:
-            check(resp.status == 200 and (await resp.read())[:4] == b"RIFF", f"signal {resp.status}")
+            check(resp.status == 200 and (await resp.read())[:4] == b"RIFF", f"signal with session token {resp.status}")
+            check(resp.headers.get("Cache-Control") == "no-store", "MA copy not cached")
+        bare = url.split("?")[0]
+        for probe in (bare, bare + "?s=wrong", bare.replace("chirp", "noise") + "?" + url.split("?")[1]):
+            async with http.get(probe) as resp:
+                check(resp.status == 401, f"signal without a valid token -> {resp.status}")
         async with http.get(f"{HA_URL}/sendspin_sync_static/sendspin-sync-card.js") as resp:
             check(resp.status == 200, f"card js {resp.status}")
-        async with http.get(f"{HA_URL}/api/sendspin_sync/signal/noise.wav?v=x") as resp:
+        async with http.get(f"{HA_URL}/api/sendspin_sync/signal/noise.wav?v=x",
+                            headers={"Authorization": f"Bearer {viewer_token}"}) as resp:
             body = await resp.read()
-            check(resp.status == 200 and body[:4] == b"RIFF" and len(body) > 10_000_000, f"noise signal {resp.status} {len(body)}")
-        from custom_components.sendspin_sync import _SIGNAL_CACHE, _load_sessions, _store
-        check("noise" in _SIGNAL_CACHE, "noise signal cached with content tag")
+            check(resp.status == 200 and body[:4] == b"RIFF" and len(body) > 10_000_000, f"noise signal for a HA user {resp.status} {len(body)}")
+        check(len(await cached("noise-*.wav")) == 1, "noise signal cached on disk")
+        from custom_components.sendspin_sync import _load_sessions, _store
+
+        # M4 + L6: passive reads never extend the session; refresh is admin only and debounced
+        rt = entry.runtime_data
+        rt.sessions.session.last_activity = 0.0
+        async with Ws(http, admin_token) as aws, Ws(http, viewer_token) as vws:
+            st = await aws.call({"type": "sendspin_sync/state"})
+            check(st["success"] and st["result"]["session"]["group_id"] == "syncgroup_one", "state as admin")
+            check(keepalive not in str(st["result"]) and rt.sessions.session.signal_token not in str(st["result"]), "state carries no session secrets")
+            await vws.call({"type": "sendspin_sync/state"})
+            check(rt.sessions.session.last_activity == 0.0, "passive state polls do not touch the session")
+            r1 = await aws.call({"type": "sendspin_sync/keepalive", "token": "wrong"})
+            check(r1["result"] == {"alive": False} and rt.sessions.session.last_activity == 0.0, "wrong keepalive token ignored")
+            r2 = await vws.call({"type": "sendspin_sync/keepalive", "token": keepalive})
+            check(not r2["success"], "keepalive requires admin")
+            r3 = await aws.call({"type": "sendspin_sync/keepalive", "token": keepalive})
+            check(r3["result"] == {"alive": True} and rt.sessions.session.last_activity > 0, "starter keepalive extends the session")
+
+            polls = lambda: sum(1 for c, _ in fake.calls if c == "players/all")
+            before = polls()
+            await vws.call({"type": "sendspin_sync/state", "refresh": True})
+            check(polls() == before, "non-admin refresh does not poll MA")
+            for _ in range(3):
+                await aws.call({"type": "sendspin_sync/state", "refresh": True})
+            check(polls() - before <= 2, f"admin refresh debounced ({polls() - before} polls for 3 requests)")
+
+            rt.sessions.last_report = {"restored": True, "warnings": ["volume x: Music Assistant detail"]}
+            st_v = await vws.call({"type": "sendspin_sync/state"})
+            st_a = await aws.call({"type": "sendspin_sync/state"})
+            check(st_v["result"]["last_report"] == {"restored": True, "warnings": [], "warning_count": 1}, "restore detail hidden from non-admins")
+            check(st_a["result"]["last_report"]["warnings"] == ["volume x: Music Assistant detail"], "restore detail shown to admins")
+            rt.sessions.last_report = None
         await _store(hass).async_save({"sessions": [{"id": "s1", "ts": 1.0, "results": []}]})
         check([x["id"] for x in await _load_sessions(hass)] == ["s1"], "measurement store round trip")
         from custom_components.sendspin_sync import _attempt_store
@@ -176,7 +318,35 @@ async def main() -> int:
         check(r["warnings"] == [], f"restore {r}")
         q = fake.queues["syncgroup_one"]
         check(q["state"] == "playing" and len(q["items"]) == 2, "queue restored")
-        check(await hass.config_entries.async_unload(entry.entry_id), "unload")
+        async with http.get(url) as resp:
+            check(resp.status == 401, f"session token invalid after stop ({resp.status})")
+
+        # --- L2: remove the entry -> revoke only a token we created ------------
+        from types import SimpleNamespace
+        from custom_components.sendspin_sync import async_remove_entry
+        legacy_ours = fake.add_token("admin", True, TOKEN_NAME)
+        legacy_user = fake.add_token("admin", True, "my own token")
+        await async_remove_entry(hass, SimpleNamespace(data={"url": MA_URL, "token": legacy_user}))
+        check(legacy_user in fake.tokens, "legacy entry: a token with another name is kept")
+        await async_remove_entry(hass, SimpleNamespace(data={"url": MA_URL, "token": legacy_ours}))
+        check(legacy_ours not in fake.tokens, "legacy entry: our legacy-named token revoked")
+        flagged_user = fake.add_token("admin", True, TOKEN_NAME)
+        await async_remove_entry(hass, SimpleNamespace(data={"url": MA_URL, "token": flagged_user, "token_created": False}))
+        check(flagged_user in fake.tokens, "token_created False: never revoked")
+        # a login-created token on the real entry, then remove it
+        f = await flows.async_init("sendspin_sync", context={"source": "reconfigure", "entry_id": entry.entry_id})
+        f = await flows.async_configure(f["flow_id"], {"url": MA_URL})
+        f = await flows.async_configure(f["flow_id"], {"next_step_id": "login"})
+        f = await flows.async_configure(f["flow_id"], {"ma_browser_url": MA_URL, "ha_url": HA_URL})
+        f = await browser_login(hass, http, f, fake.add_token("admin", long_lived=False, name="login"))
+        await hass.async_block_till_done()
+        entry = hass.config_entries.async_entries("sendspin_sync")[0]
+        created = entry.data["token"]
+        check(entry.data.get("token_created") is True and created in fake.tokens, "login token on the entry")
+        check(manual in fake.tokens, "replaced manual token kept (not ours)")
+        await hass.config_entries.async_remove(entry.entry_id)
+        await hass.async_block_till_done()
+        check(created not in fake.tokens, "entry removal revoked the created token")
     finally:
         await http.close()
         await hass.async_stop()

@@ -48,3 +48,31 @@ def test_pleasant_signals_render():
         assert _read(data) == (24000, 1, 2, 3 * 24000)
         assert data == signals.render_short(name, 3)  # deterministic
     assert set(signals.SIGNAL_INFO) >= {"noise", "soft", "musical"}
+
+
+def test_full_render_streams_with_little_memory(tmp_path):
+    """L3: a six-minute signal renders to disk without holding it in memory
+    (the one-shot FFT render peaked at 366-597 MiB)."""
+    import tracemalloc
+
+    pytest = __import__("pytest")
+    pytest.importorskip("numpy")
+    path = tmp_path / "noise.wav"
+    tracemalloc.start()
+    try:
+        signals.render_to_file("noise", path)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 32 * 2**20, f"peak {peak / 2**20:.0f} MiB"
+    with wave.open(str(path)) as wav:
+        assert (wav.getframerate(), wav.getnframes()) == (24000, signals.NOISE_SECONDS * 24000)
+    assert not list(tmp_path.glob(".*.tmp"))  # written atomically
+
+
+def test_render_short_matches_full_render_format():
+    pytest = __import__("pytest")
+    pytest.importorskip("numpy")
+    for name in ("noise", "soft", "musical", "pad"):
+        data = signals.render_short(name, 2)
+        assert _read(data) == (24000, 1, 2, 2 * 24000)

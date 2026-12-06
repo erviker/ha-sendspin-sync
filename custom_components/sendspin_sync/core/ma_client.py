@@ -39,6 +39,23 @@ class MaCommandError(MaError):
         self.status = status
 
 
+class QueueTooLargeError(MaError):
+    """The queue has more items than we are willing to read."""
+
+
+QUEUE_PAGE = 500
+
+
+def describe_error(err: BaseException) -> str:
+    """Safe text for a transport error: the exception type only.
+
+    Never ``repr(err)`` or ``str(err)`` of aiohttp errors: a
+    ``ClientResponseError`` (e.g. ``TooManyRedirects``) carries the request
+    info, including the ``Authorization`` header, in its repr.
+    """
+    return type(err).__name__
+
+
 def clamp_delay(value: float) -> int:
     """Round and clamp a delay to the range MA accepts."""
     return max(DELAY_MIN_MS, min(DELAY_MAX_MS, int(round(value))))
@@ -67,22 +84,34 @@ class MaClient:
         payload = {"command": command, "args": args, "message_id": f"sss-{next(self._ids)}"}
         headers = {"Authorization": f"Bearer {self._token}"}
         try:
+            # never follow redirects: aiohttp would resend the bearer token to
+            # the new location, and its redirect errors carry the header
             async with self._session.post(
-                self._url, json=payload, headers=headers, timeout=self._timeout
+                self._url,
+                json=payload,
+                headers=headers,
+                timeout=self._timeout,
+                allow_redirects=False,
             ) as resp:
+                if 300 <= resp.status < 400:
+                    raise MaCommandError(command, resp.status, "redirect")
                 text = await resp.text()
                 if resp.status in (401, 403):
                     raise MaAuthError(f"{command}: HTTP {resp.status}")
                 if resp.status >= 400:
-                    raise MaCommandError(command, resp.status, text)
+                    raise MaCommandError(command, resp.status, self._redact(text))
                 if not text:
                     return None
                 try:
                     return await resp.json(content_type=None)
-                except ValueError as err:
-                    raise MaCommandError(command, resp.status, "invalid JSON") from err
+                except ValueError:
+                    raise MaCommandError(command, resp.status, "invalid JSON") from None
         except (aiohttp.ClientError, asyncio.TimeoutError) as err:
-            raise MaConnectionError(f"{command}: {err!r}") from err
+            # from None: a logged traceback must not show the aiohttp error either
+            raise MaConnectionError(f"{command}: {describe_error(err)}") from None
+
+    def _redact(self, text: str) -> str:
+        return text.replace(self._token, "***") if self._token else text
 
     # players -----------------------------------------------------------------
 
@@ -129,9 +158,30 @@ class MaClient:
     async def queue_get(self, queue_id: str) -> dict[str, Any] | None:
         return await self.command("player_queues/get", queue_id=queue_id)
 
-    async def queue_items(self, queue_id: str, limit: int = 500) -> list[dict[str, Any]]:
-        result = await self.command("player_queues/items", queue_id=queue_id, limit=limit)
+    async def queue_items(
+        self, queue_id: str, limit: int = QUEUE_PAGE, offset: int = 0
+    ) -> list[dict[str, Any]]:
+        """One page of queue items (MA returns ``items[offset:offset + limit]``)."""
+        result = await self.command(
+            "player_queues/items", queue_id=queue_id, limit=limit, offset=offset
+        )
         return list(result or [])
+
+    async def queue_items_all(self, queue_id: str, max_items: int) -> list[dict[str, Any]]:
+        """Every item of a queue, page by page.
+
+        Raises ``QueueTooLargeError`` when the queue holds more than
+        ``max_items`` items.
+        """
+        items: list[dict[str, Any]] = []
+        for _ in range(max_items // QUEUE_PAGE + 2):
+            page = await self.queue_items(queue_id, QUEUE_PAGE, len(items))
+            items.extend(page)
+            if len(items) > max_items:
+                raise QueueTooLargeError(f"queue {queue_id} has more than {max_items} items")
+            if len(page) < QUEUE_PAGE:
+                return items
+        raise QueueTooLargeError(f"queue {queue_id} has more than {max_items} items")
 
     async def active_queue(self, player_id: str) -> dict[str, Any] | None:
         return await self.command("player_queues/get_active_queue", player_id=player_id)

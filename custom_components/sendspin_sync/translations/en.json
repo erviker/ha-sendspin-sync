@@ -11,6 +11,10 @@
           "url": "Pre-filled from the Music Assistant integration when present, e.g. http://localhost:8095. It does not need to work in your browser."
         }
       },
+      "insecure": {
+        "title": "Unencrypted connection",
+        "description": "Home Assistant reaches Music Assistant at {url} over plain HTTP. The Music Assistant token this integration uses has administrator rights, and every request sends it in clear text: anyone who can watch the network between Home Assistant and Music Assistant can take it over.\n\nUse an HTTPS address (for example through a reverse proxy) if the traffic crosses a network you do not fully trust. Plain HTTP is fine for the Music Assistant add-on and for a server on the same host. Submit to continue anyway."
+      },
       "method": {
         "title": "Sign in",
         "description": "Sendspin Sync needs a Music Assistant administrator token.",
@@ -155,6 +159,10 @@
     "delay_unsupported": {
       "title": "Some Sendspin players have no sync delay",
       "description": "These players are online but Music Assistant does not offer a sync delay for them: {players}. Update the Sendspin client on the device (it must support output delay) and Music Assistant. Their delay entities stay unavailable until then."
+    },
+    "insecure_connection": {
+      "title": "Music Assistant token sent over plain HTTP",
+      "description": "Sendspin Sync talks to Music Assistant at {url} over unencrypted HTTP and sends its Music Assistant administrator token with every request. Anyone who can watch that network traffic can take over Music Assistant.\n\nIf the connection crosses a network you do not fully trust, switch to an HTTPS address: open the integration, choose Reconfigure and enter the https:// address. This warning is not shown for the Music Assistant add-on or a server on the same host."
     }
   }
 }

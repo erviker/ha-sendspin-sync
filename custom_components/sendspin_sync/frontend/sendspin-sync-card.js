@@ -323,7 +323,11 @@ class SendspinSyncCard extends HTMLElement {
     clearInterval(this._poll)
     clearTimeout(this._detachTimer)
     this._poll = setInterval(() => {
-      if (!document.hidden && !this._busy && !this._wiz) this._refresh(false)
+      if (document.hidden) return
+      // a session this card started from the manual controls: keep it alive
+      // while the card is visible (passive state reads never do)
+      if (this._own && !this._wiz) this._keepalive(this._own)
+      if (!this._busy && !this._wiz) this._refresh(false)
     }, 10000)
   }
 
@@ -349,12 +353,15 @@ class SendspinSyncCard extends HTMLElement {
   async _refresh(force) {
     if (!this._hass) return
     try {
-      this._data = await this._hass.callWS({ type: 'sendspin_sync/state', refresh: !!force })
+      // only administrators may make the server re-read Music Assistant
+      const refresh = !!force && !!this._hass.user?.is_admin
+      this._data = await this._hass.callWS({ type: 'sendspin_sync/state', refresh })
       this._error = null
     } catch (err) {
       this._error = err.message || String(err)
     }
     const groups = this._data?.groups || []
+    if (this._own && this._data && this._data.session?.group_id !== this._own.group_id) this._own = null
     if (this._data?.session) this._group = this._data.session.group_id
     if (!groups.find((g) => g.group_id === this._group)) this._group = groups[0]?.group_id || null
     if (!this._interacting) this._render()
@@ -415,6 +422,23 @@ class SendspinSyncCard extends HTMLElement {
     await this._refresh(false)
   }
 
+  /** Start a session; returns the keepalive handle only its starter gets. */
+  async _startSession(data) {
+    const resp = await this._hass.callWS({
+      type: 'call_service',
+      domain: 'sendspin_sync',
+      service: 'start_session',
+      service_data: data,
+      return_response: true
+    })
+    const token = resp?.response?.keepalive_token
+    return token ? { group_id: data.group_id, token } : null
+  }
+
+  _keepalive(own) {
+    return this._hass.callWS({ type: 'sendspin_sync/keepalive', token: own.token }).catch(() => ({ alive: false }))
+  }
+
   async _stopSession(groupId) {
     const resp = await this._hass.callWS({
       type: 'call_service',
@@ -462,7 +486,8 @@ class SendspinSyncCard extends HTMLElement {
     this._busy = true
     this._render()
     try {
-      const resp = await fetch(info.url, { cache: 'force-cache' })
+      // the signal view only serves authenticated users (and MA with the session token)
+      const resp = await this._hass.fetchWithAuth(info.url, { cache: 'force-cache' })
       if (!resp.ok) throw new Error(`signal HTTP ${resp.status}`)
       const wav = parseWav(await resp.arrayBuffer())
       wiz.periodMs = (wav.samples.length / wav.sampleRate) * 1000
@@ -480,7 +505,7 @@ class SendspinSyncCard extends HTMLElement {
       wiz.status = this.t('wiz_starting')
       this._render()
       // every member stays in the stream (one timeline); all but one are turned down
-      await this._hass.callService('sendspin_sync', 'start_session', {
+      const own = await this._startSession({
         group_id: group.group_id,
         signal: sound,
         volume: this._volume,
@@ -489,9 +514,7 @@ class SendspinSyncCard extends HTMLElement {
       wiz.sessionStarted = true
       wiz.streamGuessSec = wiz.rec.now() + 1.0
       // keep the server-side session alive only while this card is open
-      wiz.keepalive = setInterval(() => {
-        this._hass.callWS({ type: 'sendspin_sync/state' }).catch(() => {})
-      }, 20000)
+      if (own) wiz.keepalive = setInterval(() => this._keepalive(own), 20000)
       wiz.onHide = () => this._wizAbort(null)
       window.addEventListener('pagehide', wiz.onHide)
       wiz.phase = 'go'
@@ -973,9 +996,18 @@ class SendspinSyncCard extends HTMLElement {
           this._call('set_volume', { group_id: this._group, volume: this._volume })
         })
       else if (act === 'start')
-        on('click', () => this._call('start_session', { group_id: this._group, signal: this._signal, volume: this._volume }))
+        on('click', async () => {
+          try {
+            this._own = await this._startSession({ group_id: this._group, signal: this._signal, volume: this._volume })
+            this._message = null
+          } catch (err) {
+            this._message = `${this.t('error')}: ${err.message || err}`
+          }
+          await this._refresh(false)
+        })
       else if (act === 'stop')
         on('click', async () => {
+          this._own = null
           try {
             const report = await this._stopSession(this._group)
             this._message = report?.warnings?.length ? `${this.t('restore_warn')} ${report.warnings.join('; ')}` : null

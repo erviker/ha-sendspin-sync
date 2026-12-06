@@ -13,6 +13,12 @@ carry most of their energy. Used by the microphone measurement.
 
 ``clicks``: an evenly spaced click track (accent every 4th) for listening by
 ear in manual mode. Not meant for measurement.
+
+Memory: the six-minute signals are generated block by block (``BLOCK``
+samples, FIR filtering with overlap-add instead of one FFT over the whole
+signal) in two passes, the first only measures the level. A full render
+needs a few MB instead of several hundred, and ``render_to_file`` writes the
+WAV straight to disk.
 """
 
 from __future__ import annotations
@@ -20,9 +26,14 @@ from __future__ import annotations
 import hashlib
 import io
 import math
+import os
 import random
-import struct
+import sys
 import wave
+from array import array
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any, BinaryIO
 
 SAMPLE_RATE = 16000
 MEASURE_SECONDS = 60
@@ -35,6 +46,10 @@ NOISE_SECONDS = 360
 NOISE_SEED = 20261206
 NOISE_BAND = (1500.0, 8000.0)
 
+# streaming: FIR length and FFT size of the overlap-add filter, block length
+FIR_TAPS = 4097
+FFT_SIZE = 1 << 15
+BLOCK = FFT_SIZE - FIR_TAPS + 1
 
 def _biquad(x: list[float], kind: str, freq: float, rate: int, q: float = 0.7071) -> list[float]:
     """RBJ biquad, in place friendly (returns a new list)."""
@@ -56,29 +71,8 @@ def _biquad(x: list[float], kind: str, freq: float, rate: int, q: float = 0.7071
     return y
 
 
-def _noise_pcm_numpy(seconds: int, seed: int) -> bytes | None:
-    """Fast path (numpy ships with Home Assistant): FFT band mask."""
-    try:
-        import numpy as np
-    except ImportError:
-        return None
-    n = seconds * NOISE_RATE
-    x = np.random.default_rng(seed).standard_normal(n)
-    spec = np.fft.rfft(x)
-    freqs = np.fft.rfftfreq(n, 1 / NOISE_RATE)
-    lo, hi = NOISE_BAND
-    edge = 200.0
-    mask = np.clip((freqs - (lo - edge)) / edge, 0, 1) * np.clip(((hi + edge) - freqs) / edge, 0, 1)
-    y = np.fft.irfft(spec * mask, n)
-    y *= 0.18 / np.sqrt(np.mean(y * y))
-    fade = int(0.05 * NOISE_RATE)
-    env = np.minimum(1.0, np.minimum(np.arange(n) / fade, (n - 1 - np.arange(n)) / fade))
-    y = np.clip(y * env, -0.9, 0.9)
-    return (y * 32767).astype("<i2").tobytes()
-
-
 def noise_samples(seconds: int = NOISE_SECONDS, seed: int = NOISE_SEED) -> list[float]:
-    """Pure Python fallback (slow for long signals)."""
+    """Pure Python noise (tests without numpy; slow and large for long signals)."""
     rng = random.Random(seed)
     x = [rng.uniform(-1.0, 1.0) for _ in range(seconds * NOISE_RATE)]
     lo, hi = NOISE_BAND
@@ -96,20 +90,28 @@ def noise_samples(seconds: int = NOISE_SECONDS, seed: int = NOISE_SEED) -> list[
     return out
 
 
-def _to_wav(samples: list[float] | bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
-    if isinstance(samples, bytes):
-        pcm = samples
-    else:
-        pcm = struct.pack(
-            f"<{len(samples)}h", *(int(max(-1.0, min(1.0, s)) * 32767) for s in samples)
-        )
+def _pcm16(samples) -> bytes:
+    """Little-endian 16-bit PCM of float samples (pure Python, 2 bytes per sample)."""
+    pcm = array("h", (int(max(-1.0, min(1.0, s)) * 32767) for s in samples))
+    if sys.byteorder == "big":
+        pcm.byteswap()
+    return pcm.tobytes()
+
+
+def _to_wav(samples, sample_rate: int = SAMPLE_RATE) -> bytes:
     buf = io.BytesIO()
-    with wave.open(buf, "wb") as wav:
+    _write_wav(buf, sample_rate, len(samples), iter([_pcm16(samples)]))
+    return buf.getvalue()
+
+
+def _write_wav(fileobj: BinaryIO, rate: int, frames: int, blocks: Iterator[bytes]) -> None:
+    with wave.open(fileobj, "wb") as wav:
         wav.setnchannels(1)
         wav.setsampwidth(2)
-        wav.setframerate(sample_rate)
-        wav.writeframes(pcm)
-    return buf.getvalue()
+        wav.setframerate(rate)
+        wav.setnframes(frames)
+        for block in blocks:
+            wav.writeframesraw(block)
 
 
 def _chirp(out: list[float], start: int, length: int, f0: float, f1: float, amp: float) -> None:
@@ -130,10 +132,10 @@ def _chirp(out: list[float], start: int, length: int, f0: float, f1: float, amp:
         out[idx] += amp * env * math.sin(2 * math.pi * (f0 * t + 0.5 * k * t * t))
 
 
-def measurement_samples(seconds: int = MEASURE_SECONDS, seed: int = MEASURE_SEED) -> list[float]:
+def measurement_samples(seconds: int = MEASURE_SECONDS, seed: int = MEASURE_SEED) -> array:
     rng = random.Random(seed)
     total = seconds * SAMPLE_RATE
-    out = [0.0] * total
+    out = array("d", bytes(8 * total))
     pos = int(0.25 * SAMPLE_RATE)
     while pos < total - SAMPLE_RATE // 4:
         length = int(rng.uniform(0.07, 0.15) * SAMPLE_RATE)
@@ -144,9 +146,9 @@ def measurement_samples(seconds: int = MEASURE_SECONDS, seed: int = MEASURE_SEED
     return out
 
 
-def click_samples(seconds: int = CLICK_SECONDS) -> list[float]:
+def click_samples(seconds: int = CLICK_SECONDS) -> array:
     total = seconds * SAMPLE_RATE
-    out = [0.0] * total
+    out = array("d", bytes(8 * total))
     period = SAMPLE_RATE // 2
     burst = int(0.004 * SAMPLE_RATE)
     for beat, start in enumerate(range(SAMPLE_RATE // 4, total - burst, period)):
@@ -159,33 +161,53 @@ def click_samples(seconds: int = CLICK_SECONDS) -> list[float]:
 
 
 def render(name: str) -> bytes:
-    if name == "noise":
-        return render_noise()
-    if name == "soft":
-        return _to_wav(soft_pcm(), NOISE_RATE)
-    if name == "musical":
-        return _to_wav(musical_pcm(), NOISE_RATE)
-    if name == "pad":
-        return _to_wav(pad_pcm(), NOISE_RATE)
-    if name == "chirp":
-        return _to_wav(measurement_samples())
-    if name == "clicks":
-        return _to_wav(click_samples())
-    raise KeyError(name)
+    """The full signal as WAV bytes (tests; the integration renders to a file)."""
+    buf = io.BytesIO()
+    write_wav(name, buf)
+    return buf.getvalue()
 
 
 def render_short(name: str, seconds: int) -> bytes:
     """A shorter version of a measurement signal (tests and previews)."""
-    if name == "noise":
-        return render_noise(seconds)
-    return _to_wav({"soft": soft_pcm, "musical": musical_pcm, "pad": pad_pcm}[name](seconds), NOISE_RATE)
+    if name not in STREAMED:
+        raise KeyError(name)
+    buf = io.BytesIO()
+    write_wav(name, buf, seconds)
+    return buf.getvalue()
 
 
 def render_noise(seconds: int = NOISE_SECONDS, use_numpy: bool = True) -> bytes:
-    pcm = _noise_pcm_numpy(seconds, NOISE_SEED) if use_numpy else None
-    if pcm is None:
+    if not use_numpy:
         return _to_wav(noise_samples(seconds), NOISE_RATE)
-    return _to_wav(pcm, NOISE_RATE)
+    return render_short("noise", seconds)
+
+
+def write_wav(name: str, fileobj: BinaryIO, seconds: int | None = None) -> None:
+    """Write a signal as WAV to a seekable binary file, block by block."""
+    if name == "chirp":
+        _write_wav(fileobj, SAMPLE_RATE, MEASURE_SECONDS * SAMPLE_RATE, iter([_pcm16(measurement_samples())]))
+        return
+    if name == "clicks":
+        _write_wav(fileobj, SAMPLE_RATE, CLICK_SECONDS * SAMPLE_RATE, iter([_pcm16(click_samples())]))
+        return
+    if name not in STREAMED:
+        raise KeyError(name)
+    seconds = NOISE_SECONDS if seconds is None else seconds
+    n = seconds * NOISE_RATE
+    _write_wav(fileobj, NOISE_RATE, n, (b.tobytes() for b in STREAMED[name](_np(), seconds)))
+
+
+def render_to_file(name: str, path: str | os.PathLike[str]) -> None:
+    """Render a signal to ``path`` atomically (temp file, then rename)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "wb") as fh:
+            write_wav(name, fh)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def content_tag(data: bytes) -> str:
@@ -194,9 +216,14 @@ def content_tag(data: bytes) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Pleasant measurement signals (numpy, which ships with Home Assistant).
-# Each is 6 minutes, non-periodic, with a 1.5 s fade-in. ``SIGNAL_INFO`` tells
-# the card which band to correlate in and how long its windows should be.
+# Pleasant measurement signals and the 1.5-8 kHz noise (numpy, which ships
+# with Home Assistant). Each is 6 minutes, non-periodic, with a fade-in.
+# ``SIGNAL_INFO`` tells the card which band to correlate in and how long its
+# windows should be.
+#
+# Every generator yields int16 blocks of ``BLOCK`` samples (the last one
+# shorter). The raw parts are generated twice from the same seeds: once to
+# measure their RMS, once to scale, fade, clip and emit them.
 # ---------------------------------------------------------------------------
 
 SIGNAL_INFO = {
@@ -213,30 +240,105 @@ def _np():
     return np
 
 
-def _shape(np, x, rate, gain_fn):
-    spec = np.fft.rfft(x)
-    f = np.fft.rfftfreq(len(x), 1 / rate)
-    return np.fft.irfft(spec * gain_fn(f), len(x))
+def _fir(np, gain_fn: Callable[[Any], Any], rate: int) -> Any:
+    """Linear-phase FIR (Hann windowed) approximating a zero-phase gain curve."""
+    f = np.fft.rfftfreq(FFT_SIZE, 1 / rate)
+    h = np.fft.irfft(gain_fn(f), FFT_SIZE)
+    half = FIR_TAPS // 2
+    return np.concatenate([h[-half:], h[: half + 1]]) * np.hanning(FIR_TAPS)
 
 
-def _finish(np, y, rms_dbfs, rate, fade_in=1.5, fade_out=0.3):
-    y = y * (10 ** (rms_dbfs / 20) / np.sqrt(np.mean(y * y)))
-    n = len(y)
-    env = np.ones(n)
-    a, b = int(fade_in * rate), int(fade_out * rate)
-    env[:a] = 0.5 - 0.5 * np.cos(np.pi * np.arange(a) / a)
-    env[n - b :] = 0.5 + 0.5 * np.cos(np.pi * np.arange(b) / b)
-    y = np.clip(y * env, -0.9, 0.9)
-    return (y * 32767).astype("<i2").tobytes()
+def _filtered_noise(np, rng, h) -> Iterator[Any]:
+    """Endless Gaussian noise through ``h`` (overlap-add), ``BLOCK`` samples a step,
+    already in steady state at the first sample."""
+    spec = np.fft.rfft(h, FFT_SIZE)
+    tail = np.zeros(FIR_TAPS - 1)
+    first = True
+    while True:
+        y = np.fft.irfft(np.fft.rfft(rng.standard_normal(BLOCK), FFT_SIZE) * spec, FFT_SIZE)
+        y[: FIR_TAPS - 1] += tail
+        tail = y[BLOCK:].copy()
+        if first:  # filter warm-up
+            first = False
+            continue
+        yield y[:BLOCK]
 
 
-def soft_pcm(seconds: int = NOISE_SECONDS, seed: int = NOISE_SEED + 1) -> bytes:
-    """Rain/surf: pink-tilted noise, 4-8 kHz rolled off, slow swells, -32 dBFS."""
-    np = _np()
+def _envelope(np, start: int, length: int, n: int, fade_in: int, fade_out: int, linear: bool) -> Any:
+    i = np.arange(start, start + length, dtype=float)
+    if linear:
+        return np.minimum(1.0, np.minimum(i / fade_in, (n - 1 - i) / fade_out))
+    env = np.ones(length)
+    head = i < fade_in
+    env[head] = 0.5 - 0.5 * np.cos(np.pi * i[head] / fade_in)
+    end = i >= n - fade_out
+    env[end] = 0.5 + 0.5 * np.cos(np.pi * (i[end] - (n - fade_out)) / fade_out)
+    return env
+
+
+def _two_pass(
+    np,
+    raw: Callable[[], Iterator[tuple[Any, ...]]],
+    n: int,
+    gains: Callable[[list[float]], list[float]],
+    fade_in: float,
+    fade_out: float,
+    linear: bool = False,
+) -> Iterator[Any]:
+    """Measure the RMS of each raw part, then mix, fade, clip and emit int16."""
+    sums: list[float] = []
+    for parts in raw():
+        if not sums:
+            sums = [0.0] * len(parts)
+        for k, part in enumerate(parts):
+            sums[k] += float(np.dot(part, part))
+    scale = gains([math.sqrt(x / n) for x in sums])
+    a, b = int(fade_in * NOISE_RATE), int(fade_out * NOISE_RATE)
+    pos = 0
+    for parts in raw():
+        y = sum(g * part for g, part in zip(scale, parts))
+        y = np.clip(y * _envelope(np, pos, len(y), n, a, b, linear), -0.9, 0.9)
+        pos += len(y)
+        yield (y * 32767).astype("<i2")
+
+
+def _blocks(stream: Iterator[Any], n: int) -> Iterator[Any]:
+    """Cut an endless ``BLOCK`` stream to ``n`` samples."""
+    pos = 0
+    for block in stream:
+        if pos >= n:
+            return
+        take = block[: n - pos]
+        pos += len(take)
+        yield take
+
+
+def noise_pcm(np, seconds: int = NOISE_SECONDS, seed: int = NOISE_SEED) -> Iterator[Any]:
+    """1.5-8 kHz noise with 200 Hz edges, -15 dBFS RMS."""
+    n = seconds * NOISE_RATE
+    lo, hi = NOISE_BAND
+    edge = 200.0
+
+    def gain(f):
+        return np.clip((f - (lo - edge)) / edge, 0, 1) * np.clip(((hi + edge) - f) / edge, 0, 1)
+
+    h = _fir(np, gain, NOISE_RATE)
+
+    def raw():
+        for block in _blocks(_filtered_noise(np, np.random.default_rng(seed), h), n):
+            yield (block,)
+
+    return _two_pass(np, raw, n, lambda rms: [0.18 / rms[0]], 0.05, 0.05, linear=True)
+
+
+def soft_pcm(np, seconds: int = NOISE_SECONDS, seed: int = NOISE_SEED + 51) -> Iterator[Any]:
+    """Rain/surf: pink-tilted noise, 4-8 kHz rolled off, slow swells, -32 dBFS.
+
+    The seed is picked by tests/js/signals.test.mjs: at -10 dB TV noise this
+    quiet signal is borderline and the outcome depends on the realisation.
+    """
     rate = NOISE_RATE
     n = seconds * rate
-    rng = np.random.default_rng(seed)
-    x = rng.standard_normal(n)
 
     def gain(f):
         f = np.maximum(f, 1.0)
@@ -245,67 +347,126 @@ def soft_pcm(seconds: int = NOISE_SECONDS, seed: int = NOISE_SEED + 1) -> bytes:
         lp = 1 / (1 + (f / 3500.0) ** 4)
         return pink * hp * lp
 
-    y = _shape(np, x, rate, gain)
-    t = np.arange(n) / rate
-    swell = 1 + 0.35 * np.sin(2 * np.pi * 0.11 * t + 1.3) + 0.2 * np.sin(2 * np.pi * 0.047 * t + 0.4)
-    return _finish(np, y * swell, -32.0, rate)
+    h = _fir(np, gain, rate)
+
+    def raw():
+        pos = 0
+        for block in _blocks(_filtered_noise(np, np.random.default_rng(seed), h), n):
+            t = np.arange(pos, pos + len(block)) / rate
+            pos += len(block)
+            swell = 1 + 0.35 * np.sin(2 * np.pi * 0.11 * t + 1.3) + 0.2 * np.sin(2 * np.pi * 0.047 * t + 0.4)
+            yield (block * swell,)
+
+    return _two_pass(np, raw, n, lambda rms: [10 ** (-32.0 / 20) / rms[0]], 1.5, 0.3)
 
 
-def musical_pcm(seconds: int = NOISE_SECONDS, seed: int = NOISE_SEED + 2) -> bytes:
+def musical_pcm(np, seconds: int = NOISE_SECONDS, seed: int = NOISE_SEED + 2) -> Iterator[Any]:
     """Soft kalimba/marimba plucks, pentatonic, random timing and pitch, -24 dBFS."""
-    np = _np()
     rate = NOISE_RATE
     n = seconds * rate
-    rng = np.random.default_rng(seed)
-    y = np.zeros(n + rate * 2)
     # C major pentatonic over two and a half octaves (C5 .. E7)
     steps = [0, 2, 4, 7, 9]
     notes = [523.25 * 2 ** ((o * 12 + st) / 12) for o in range(3) for st in steps][:13]
-    t = 0.25
-    while t < seconds - 0.5:
-        for _ in range(1 if rng.random() < 0.8 else 2):  # sometimes a dyad
-            f0 = notes[rng.integers(len(notes))]
-            dur = rng.uniform(0.35, 0.8)
-            k = int(dur * rate)
-            tt = np.arange(k) / rate
-            tau = rng.uniform(0.12, 0.3)
-            env = np.exp(-tt / tau) * (1 - np.exp(-tt / 0.002))
-            tone = np.sin(2 * np.pi * f0 * tt) + 0.25 * np.sin(2 * np.pi * 3.9 * f0 * tt) * np.exp(-tt / 0.05)
-            # the "tine" click: a short band-limited noise burst gives a sharp correlation peak
-            burst_len = int(0.012 * rate)
-            burst = rng.standard_normal(burst_len) * np.hanning(burst_len)
-            burst = _shape(np, burst, rate, lambda f: ((f > 1800) & (f < 7000)).astype(float))
-            note = 0.8 * tone * env
-            note[:burst_len] += 0.5 * burst
-            i = int(t * rate)
-            y[i : i + k] += note * rng.uniform(0.6, 1.0)
-        t += rng.uniform(0.12, 0.45)
-    return _finish(np, y[:n], -24.0, rate)
+    burst_len = int(0.012 * rate)
+    max_len = int(0.8 * rate) + 1
+    burst_mask = None
+
+    def plucks(rng) -> Iterator[tuple[int, Any]]:
+        nonlocal burst_mask
+        t = 0.25
+        while t < seconds - 0.5:
+            for _ in range(1 if rng.random() < 0.8 else 2):  # sometimes a dyad
+                f0 = notes[rng.integers(len(notes))]
+                k = int(rng.uniform(0.35, 0.8) * rate)
+                tt = np.arange(k) / rate
+                tau = rng.uniform(0.12, 0.3)
+                env = np.exp(-tt / tau) * (1 - np.exp(-tt / 0.002))
+                tone = np.sin(2 * np.pi * f0 * tt) + 0.25 * np.sin(2 * np.pi * 3.9 * f0 * tt) * np.exp(-tt / 0.05)
+                # the "tine" click: a short band-limited noise burst gives a sharp correlation peak
+                burst = rng.standard_normal(burst_len) * np.hanning(burst_len)
+                if burst_mask is None:
+                    f = np.fft.rfftfreq(burst_len, 1 / rate)
+                    burst_mask = ((f > 1800) & (f < 7000)).astype(float)
+                burst = np.fft.irfft(np.fft.rfft(burst) * burst_mask, burst_len)
+                note = 0.8 * tone * env
+                note[:burst_len] += 0.5 * burst
+                yield int(t * rate), note * rng.uniform(0.6, 1.0)
+            t += rng.uniform(0.12, 0.45)
+
+    def raw():
+        buf = np.zeros(BLOCK + max_len)
+        start = 0
+        for at, note in plucks(np.random.default_rng(seed)):
+            while at >= start + BLOCK:
+                if start >= n:
+                    return
+                yield (buf[: min(BLOCK, n - start)].copy(),)
+                buf[:-BLOCK] = buf[BLOCK:]
+                buf[-BLOCK:] = 0
+                start += BLOCK
+            buf[at - start : at - start + len(note)] += note
+        while start < n:
+            yield (buf[: min(BLOCK, n - start)].copy(),)
+            buf[:-BLOCK] = buf[BLOCK:]
+            buf[-BLOCK:] = 0
+            start += BLOCK
+
+    return _two_pass(np, raw, n, lambda rms: [10 ** (-24.0 / 20) / rms[0]], 1.5, 0.3)
 
 
-def pad_pcm(seconds: int = NOISE_SECONDS, seed: int = NOISE_SEED + 3) -> bytes:
-    """Quiet chord pad with an embedded low-level noise sequence (1.5-8 kHz)."""
-    np = _np()
+PAD_CHORDS = [
+    [130.81, 164.81, 196.0, 246.94],
+    [110.0, 130.81, 164.81, 196.0],
+    [87.31, 110.0, 130.81, 164.81],
+    [98.0, 123.47, 146.83, 196.0],
+]
+
+
+def pad_pcm(np, seconds: int = NOISE_SECONDS, seed: int = NOISE_SEED + 3) -> Iterator[Any]:
+    """Quiet chord pad (-26 dBFS) with an embedded low-level noise sequence
+    (1.5-8 kHz, -36 dBFS)."""
     rate = NOISE_RATE
     n = seconds * rate
-    t = np.arange(n) / rate
-    rng = np.random.default_rng(seed)
-    chords = [[130.81, 164.81, 196.0, 246.94], [110.0, 130.81, 164.81, 196.0], [87.31, 110.0, 130.81, 164.81], [98.0, 123.47, 146.83, 196.0]]
-    pad = np.zeros(n)
     seg = int(8 * rate)
-    for c, start in enumerate(range(0, n, seg)):
-        end = min(n, start + seg)
-        tt = t[start:end]
-        for f in chords[c % len(chords)]:
-            for detune in (0.997, 1.003):
-                pad[start:end] += np.sin(2 * np.pi * f * detune * tt + rng.uniform(0, 6.28))
-        xf = int(0.5 * rate)  # crossfade between chords
-        ramp = np.ones(end - start)
-        ramp[:xf] = np.linspace(0, 1, xf)
-        ramp[-xf:] = np.linspace(1, 0, xf)
-        pad[start:end] *= ramp
-    pad *= 10 ** (-26 / 20) / np.sqrt(np.mean(pad * pad))
-    noise = _shape(np, rng.standard_normal(n), rate, lambda f: ((f > 1500) & (f < 8000)).astype(float))
-    noise *= 10 ** (-36 / 20) / np.sqrt(np.mean(noise * noise))
-    y = pad + noise
-    return _finish(np, y, 20 * np.log10(np.sqrt(np.mean(y * y))), rate)
+    xf = int(0.5 * rate)  # crossfade between chords
+    h = _fir(np, lambda f: ((f > 1500) & (f < 8000)).astype(float), rate)
+
+    def raw():
+        rng = np.random.default_rng(seed)
+        phases = [
+            [[rng.uniform(0, 6.28) for _ in (0.997, 1.003)] for _ in PAD_CHORDS[c % len(PAD_CHORDS)]]
+            for c in range(math.ceil(n / seg))
+        ]
+        noise = _blocks(_filtered_noise(np, rng, h), n)
+        for pos in range(0, n, BLOCK):
+            end = min(n, pos + BLOCK)
+            pad = np.zeros(end - pos)
+            for c in range(pos // seg, (end - 1) // seg + 1):
+                s0, e0 = c * seg, min(n, c * seg + seg)
+                lo, hi = max(pos, s0), min(end, e0)
+                idx = np.arange(lo, hi)
+                tt = idx / rate
+                part = np.zeros(hi - lo)
+                for f, ph in zip(PAD_CHORDS[c % len(PAD_CHORDS)], phases[c]):
+                    for detune, p in zip((0.997, 1.003), ph):
+                        part += np.sin(2 * np.pi * f * detune * tt + p)
+                j = idx - s0
+                ramp = np.ones(hi - lo)
+                head = j < xf
+                ramp[head] = j[head] / (xf - 1)
+                tail = j >= (e0 - s0) - xf
+                ramp[tail] = 1 - (j[tail] - ((e0 - s0) - xf)) / (xf - 1)
+                pad[lo - pos : hi - pos] = part * ramp
+            yield pad, next(noise)
+
+    return _two_pass(
+        np, raw, n, lambda rms: [10 ** (-26 / 20) / rms[0], 10 ** (-36 / 20) / rms[1]], 1.5, 0.3
+    )
+
+
+STREAMED: dict[str, Callable[..., Iterator[Any]]] = {
+    "noise": noise_pcm,
+    "soft": soft_pcm,
+    "musical": musical_pcm,
+    "pad": pad_pcm,
+}

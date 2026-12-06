@@ -78,3 +78,113 @@ def test_clamp_delay():
 def test_repr_hides_token():
     client = MaClient(None, "http://x", "secret-token")  # type: ignore[arg-type]
     assert "secret" not in repr(client)
+
+
+# --- M1: the token never leaks through redirects or error text -------------
+
+SECRET = "SECRET-TOKEN-XYZ"
+
+
+def _all_text(err: BaseException) -> str:
+    import traceback
+
+    return str(err) + repr(err) + "".join(traceback.format_exception(err))
+
+
+@pytest.fixture
+async def redirect_servers():
+    """/api redirects to itself (loop) or to a second server (cross host)."""
+    from aiohttp import web
+
+    seen: list[str | None] = []
+
+    async def sink(request):
+        seen.append(request.headers.get("Authorization"))
+        return web.json_response([])
+
+    target = TestServer(_app(sink))
+    await target.start_server()
+
+    async def loop(request):
+        raise web.HTTPFound("/api")
+
+    async def cross(request):
+        raise web.HTTPTemporaryRedirect(str(target.make_url("/api")))
+
+    looping = TestServer(_app(loop))
+    crossing = TestServer(_app(cross))
+    await looping.start_server()
+    await crossing.start_server()
+    yield looping, crossing, seen
+    for srv in (looping, crossing, target):
+        await srv.close()
+
+
+def _app(handler):
+    from aiohttp import web
+
+    app = web.Application()
+    app.router.add_route("*", "/api", handler)
+    app.router.add_route("*", "/info", handler)
+    return app
+
+
+async def test_redirect_loop_never_leaks_token(redirect_servers):
+    looping, crossing, seen = redirect_servers
+    async with aiohttp.ClientSession() as session:
+        for srv in (looping, crossing):
+            client = MaClient(session, str(srv.make_url("")), SECRET)
+            with pytest.raises(MaCommandError) as err:
+                await client.players()
+            assert 300 <= err.value.status < 400
+            assert SECRET not in _all_text(err.value)
+    assert seen == []  # the redirect target never got the token
+
+
+async def test_server_info_does_not_follow_redirects(redirect_servers):
+    from core.auth import server_info
+
+    looping, crossing, seen = redirect_servers
+    async with aiohttp.ClientSession() as session:
+        for srv in (looping, crossing):
+            with pytest.raises(MaConnectionError):
+                await server_info(session, str(srv.make_url("")))
+    assert seen == []
+
+
+async def test_connection_error_text_has_no_details():
+    async with aiohttp.ClientSession() as session:
+        client = MaClient(session, "http://127.0.0.1:9", SECRET, timeout=2)
+        with pytest.raises(MaConnectionError) as err:
+            await client.players()
+    assert SECRET not in _all_text(err.value)
+    assert err.value.__cause__ is None
+
+
+async def test_error_body_echoing_the_token_is_redacted():
+    from aiohttp import web
+
+    async def echo(request):
+        return web.Response(status=500, text="proxy saw " + request.headers["Authorization"])
+
+    server = TestServer(_app(echo))
+    await server.start_server()
+    async with aiohttp.ClientSession() as session:
+        client = MaClient(session, str(server.make_url("")), SECRET)
+        with pytest.raises(MaCommandError) as err:
+            await client.players()
+    await server.close()
+    assert SECRET not in _all_text(err.value)
+
+
+async def test_queue_items_all_pages_until_exhausted(ma):
+    from core.ma_client import QueueTooLargeError
+
+    fake, client, _, _ = ma
+    fake.add_queue("q", [f"lib://t{i}" for i in range(1200)], current=0, state="idle")
+    items = await client.queue_items_all("q", 2000)
+    assert [i["name"] for i in items] == [f"lib://t{i}" for i in range(1200)]
+    offsets = [a["offset"] for c, a in fake.calls if c == "player_queues/items"]
+    assert offsets == [0, 500, 1000]
+    with pytest.raises(QueueTooLargeError):
+        await client.queue_items_all("q", 1000)

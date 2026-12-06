@@ -201,7 +201,10 @@ class FakeMa:
         if command == "player_queues/get":
             return self.queue_view(a["queue_id"])
         if command == "player_queues/items":
-            return copy.deepcopy(self.queues.get(a["queue_id"], {"items": []})["items"])
+            # like MA: items[offset:offset + limit], limit defaults to 500
+            items = self.queues.get(a["queue_id"], {"items": []})["items"]
+            offset, limit = a.get("offset", 0), a.get("limit", 500)
+            return copy.deepcopy(items[offset : offset + limit])
         if command == "player_queues/get_active_queue":
             return None
         if command == "player_queues/play_media":

@@ -29,8 +29,13 @@ All volumes, mute states and the group queue are saved before a session and rest
   Sendspin provider offers `sendspin_static_delay`, and only for Sendspin clients
   that announce output-delay support. On older servers or clients the entity stays
   *unavailable* and the card says why.
-- A Music Assistant **administrator** user (changing a player setting needs admin
-  rights). The setup logs in and creates the token for you.
+- A Music Assistant **administrator** user. Saving a player setting
+  (`config/players/save`) needs the `config.players.write` scope, which Music
+  Assistant 2.10.15 grants only to the *admin* role (and its internal *service*
+  role), not to *user* or *guest*. The setup logs in and creates the token for you.
+  See [Security](#security) for what that token can do.
+- `numpy` (Home Assistant OS and Container ship it; it is declared in the manifest
+  so a Home Assistant Core install gets it too).
 - For the microphone measurement: Home Assistant opened over **HTTPS** (or the
   Home Assistant companion app). Browsers only allow the microphone in a secure context.
 - Music Assistant must be able to download the test signal from Home Assistant
@@ -65,7 +70,10 @@ Copy `custom_components/sendspin_sync` into your Home Assistant
 
 1. **Music Assistant URL**: the address Home Assistant uses to reach the server
    (pre-filled from the Music Assistant integration when present, otherwise
-   `http://localhost:8095`). It only has to work from Home Assistant.
+   `http://localhost:8095`). It only has to work from Home Assistant. Prefer
+   `https://` when the traffic crosses your network: with plain `http://` to another
+   host the setup shows a warning and a repair issue stays open (see
+   [Security](#security)).
 2. Choose **Log in with Music Assistant** (recommended) or **Enter a token manually**.
 
 ### Log in with Music Assistant
@@ -80,8 +88,11 @@ Copy `custom_components/sendspin_sync` into your Home Assistant
 3. Music Assistant redirects back to `/api/sendspin_sync/auth/callback`, the dialog in
    Home Assistant continues by itself and the window closes.
 4. The integration exchanges the short-lived login session for a long-lived token named
-   *Home Assistant - Sendspin Sync* (valid one year), revokes the login session and any
-   older token with that name, and stores the token only in the config entry.
+   *Home Assistant - Sendspin Sync (xxxxxxxx)* (valid one year; the suffix is the start
+   of this Home Assistant's instance id), revokes the login session and its own older
+   tokens (that name, plus the token it replaces), and stores the token only in the
+   config entry. Removing the integration revokes a token it created; a token you
+   entered manually is left alone.
 
 The user must be a Music Assistant **administrator**.
 
@@ -112,9 +123,11 @@ and paste it. It is validated against the Music Assistant API.
 
 - **Poll interval**: how often groups, players and delays are read (default 30 s).
 - **Home Assistant URL for Music Assistant**: base URL Music Assistant uses to fetch
-  the test signal (`/api/sendspin_sync/signal/noise.wav`, `chirp.wav` or `clicks.wav`, no authentication, contains
-  only generated tones). Defaults to Home Assistant's internal URL. If Music Assistant
-  runs as an add-on with host networking, `http://127.0.0.1:8123` also works.
+  the test signal (`/api/sendspin_sync/signal/<sound>.wav?s=<session token>`, only
+  generated tones). Without Home Assistant credentials the signal is only served for
+  the running session's random token. Defaults to Home Assistant's internal URL. If
+  Music Assistant runs as an add-on with host networking, `http://127.0.0.1:8123` also
+  works.
 
 ## The card
 
@@ -243,8 +256,15 @@ little energy in the signal band, which is why it is still measured at -30 dB.
 | `sendspin_sync.stop_session` | `group_id` (optional) | Stop the signal and restore everything; returns warnings |
 | `sendspin_sync.refresh` | | Re-read Music Assistant |
 
+The session services need a Home Assistant **administrator** (automations and
+scripts may call them). `start_session` returns a `keepalive_token`; only the caller
+that started a session can keep it alive (the card does this while it is open, via the
+`sendspin_sync/keepalive` WebSocket command). Solo and volume changes also count as
+activity; reading the state does not.
+
 Only one session runs at a time. An idle session is restored automatically after
-20 minutes, and on integration unload or Home Assistant shutdown.
+3 minutes for the measurement sounds and 20 minutes for clicks or no signal, and on
+integration unload or Home Assistant shutdown.
 
 ### Upgrading Sendspin clients
 
@@ -260,8 +280,46 @@ automations refer to them.
   queue at test volume. The previous repeat mode is restored.
 - A queue that was playing resumes on the same item and position.
 - A paused queue comes back stopped on the same item.
+- Only the test signal of this session is removed again, by its queue item id. Changes
+  you make to the queue during a session are kept.
+- The queue is only cleared and rebuilt when that gives exactly the same items back: when
+  nothing but test signals is left in it, or when it still equals the saved queue item
+  for item. Otherwise it is left alone and the stop report carries a warning.
 - If the queue had played to its end, Music Assistant clears it when the test signal is
-  enqueued. The integration rebuilds it from the saved items (position is lost).
+  enqueued. The integration rebuilds it from the saved items (position is lost). If that
+  cannot be done exactly (more than 2000 items, or items without a URI), the session
+  refuses to play a signal into that queue instead.
+- Queues with more than 2000 items are never listed or rebuilt: playback is put back
+  on the same item and the test signal is deleted by id.
+
+## Security
+
+- **The token is a Music Assistant administrator token.** Verified in the Music
+  Assistant 2.10.15 source: `config/players/save` requires the `config.players.write`
+  scope; *admin* has every scope, *user* and *guest* do not have this one, and only
+  Music Assistant's internal *service* role has it besides admin. Whoever holds the
+  token can do anything an MA administrator can. It is stored only in the Home
+  Assistant config entry.
+- **Plain HTTP sends that token in clear text** with every request. That is fine for
+  the Music Assistant add-on (internal Supervisor network) and for a server on the
+  same host (`localhost`). If the traffic crosses a network you do not fully trust,
+  use an `https://` address (for example via a reverse proxy). With `http://` to
+  another host the setup warns and a repair issue stays open until you reconfigure.
+- The integration never follows HTTP redirects with the token, and its errors never
+  contain request headers.
+- The test signal endpoint is not authenticated for Music Assistant, so it only
+  serves the running session's random URL; anyone else needs Home Assistant
+  credentials. Signals are rendered once per version to `.cache/sendspin_sync/`
+  (not backed up) with a few MB of memory.
+- The login callback accepts one-time 256-bit states only. A login code that arrives
+  for an unknown or expired request is revoked in Music Assistant (best effort, rate
+  limited, only towards the configured Music Assistant). Binding the state to the
+  browser with a cookie is not done: the companion apps open the Music Assistant login
+  in a browser that does not share cookies with the app, so legitimate logins would
+  fail.
+- Session services and the session WebSocket commands need a Home Assistant
+  administrator. Non-admin users can read the state but get no Music Assistant error
+  details and cannot trigger a refresh.
 
 ## Test sound comparison
 
@@ -274,7 +332,7 @@ time per speaker, or rejected.
 | Precise | babble / TV / fan | 0.01 ms, 9 s | 0.01 ms, 9 s | 0.01 ms, 9 s | 0.01 ms, 9 s |
 | Musical | babble | 0.00 ms, 13 s | 0.01 ms, 13 s | 0.01 ms, 32 s | rejected |
 | Musical | TV | 0.00 ms, 13 s | 0.00 ms, 13 s | 0.01 ms, 23 s | rejected |
-| Soft | babble | 0.00 ms, 17 s | 0.01 ms, 17 s | 0.00 ms, 26 s | rejected |
+| Soft | babble | 0.00 ms, 17 s | 0.01 ms, 17 s | 0.04 ms, 34 s | rejected |
 | Soft | TV | 0.00 ms, 17 s | 0.01 ms, 17 s | 0.01 ms, 34 s | rejected |
 
 In a loud room, use *Precise*, *Longer measurement* or a higher test volume.

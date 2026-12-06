@@ -18,7 +18,11 @@ Verified against Music Assistant 2.10.15 (``controllers/webserver``):
   consent page first and then redirect (``oauth_callback.html``).
 - ``auth/token/create`` (any authenticated user) creates a long-lived token
   (1 year, no renewal); ``auth/token/revoke`` deletes a token by id (the JWT
-  ``jti``); ``auth/tokens`` lists the user's tokens.
+  ``jti``), a user may revoke any of their own tokens (with the token itself
+  too); ``auth/tokens`` lists the user's tokens.
+- ``config/players/save`` (the sync delay) needs the ``config.players.write``
+  scope: role ``admin`` (all scopes) and the internal ``service`` role have it,
+  ``user`` and ``guest`` do not.
 """
 
 from __future__ import annotations
@@ -26,17 +30,28 @@ from __future__ import annotations
 import base64
 import ipaddress
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote, urlparse
 
 import aiohttp
 
-from .ma_client import MaAuthError, MaClient, MaConnectionError, MaError
+from .ma_client import MaAuthError, MaClient, MaConnectionError, MaError, describe_error
 
+# 0.3.2 and older named every token this; it is only revoked when it is the
+# token of the entry being replaced (another Home Assistant may use the name)
 TOKEN_NAME = "Home Assistant - Sendspin Sync"
 LOGIN_DEVICE_NAME = "Home Assistant - Sendspin Sync (login)"
 CALLBACK_PATH = "/api/sendspin_sync/auth/callback"
+# roles that may save player settings (config.players.write) in MA 2.10
+WRITE_ROLES = ("admin", "service")
+
+
+def token_name(instance_id: str) -> str:
+    """Per Home Assistant instance token name, so cleanup never touches the
+    tokens of another Home Assistant using the same MA user."""
+    return f"{TOKEN_NAME} ({instance_id[:8]})" if instance_id else TOKEN_NAME
 
 
 class NotAdminError(MaError):
@@ -51,6 +66,29 @@ def jwt_claims(token: str) -> dict[str, Any]:
         return json.loads(base64.urlsafe_b64decode(payload))
     except (IndexError, ValueError):
         return {}
+
+
+# Supervisor add-on hostnames on the internal hassio network, e.g.
+# d5369777-music-assistant (repository hash or "local", then the add-on slug)
+_ADDON_HOST = re.compile(r"^(?:[0-9a-f]{8}|local)-[a-z0-9-]+$")
+_HASSIO_NETWORK = ipaddress.ip_network("172.30.32.0/23")
+
+
+def insecure_url(url: str) -> bool:
+    """The token would cross a network in clear text: plain http to a host
+    that is neither loopback nor the Music Assistant add-on on the internal
+    Supervisor network."""
+    parsed = urlparse(url)
+    if parsed.scheme != "http":
+        return False
+    host = (parsed.hostname or "").lower()
+    if host == "localhost" or _ADDON_HOST.match(host):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    return not (ip.is_loopback or ip in _HASSIO_NETWORK)
 
 
 def callback_url(ha_base_url: str, state: str) -> str:
@@ -94,13 +132,15 @@ async def server_info(session: aiohttp.ClientSession, api_url: str) -> dict[str,
     """Unauthenticated ``GET /info`` (version, base_url, external_url)."""
     try:
         async with session.get(
-            f"{api_url.rstrip('/')}/info", timeout=aiohttp.ClientTimeout(total=10)
+            f"{api_url.rstrip('/')}/info",
+            timeout=aiohttp.ClientTimeout(total=10),
+            allow_redirects=False,
         ) as resp:
             if resp.status != 200:
                 raise MaConnectionError(f"/info: HTTP {resp.status}")
             return await resp.json(content_type=None)
     except (aiohttp.ClientError, TimeoutError, ValueError) as err:
-        raise MaConnectionError(f"/info: {err!r}") from err
+        raise MaConnectionError(f"/info: {describe_error(err)}") from None
 
 
 @dataclass
@@ -108,15 +148,23 @@ class ExchangeResult:
     token: str
     username: str | None
     warnings: list[str] = field(default_factory=list)
+    # True when this integration created the token (and may revoke it later)
+    created: bool = False
 
 
 async def exchange_code(
-    session: aiohttp.ClientSession, api_url: str, code: str, token_name: str = TOKEN_NAME
+    session: aiohttp.ClientSession,
+    api_url: str,
+    code: str,
+    name: str = TOKEN_NAME,
+    previous_token_id: str | None = None,
 ) -> ExchangeResult:
     """Turn the login code into a long-lived admin token and clean up.
 
-    Revokes the short-lived login session and earlier tokens this integration
-    created (same name), so tokens do not pile up on reauth.
+    Revokes the short-lived login session, earlier tokens of this Home
+    Assistant (``name``) and, for the legacy shared name, only the token of the
+    entry being replaced (``previous_token_id``), so tokens do not pile up on
+    reauth without touching other installations.
     """
     warnings: list[str] = []
     claims = jwt_claims(code)
@@ -125,12 +173,13 @@ async def exchange_code(
     try:
         # UserRole.ADMIN in music_assistant_models; custom roles are plain strings
         role = (me or {}).get("role") or claims.get("role")
-        if role != "admin":
+        if role not in WRITE_ROLES:
             raise NotAdminError(f"user role is {role!r}")
-        if claims.get("is_long_lived"):
+        created = not claims.get("is_long_lived")
+        if not created:
             token = code
         else:
-            token = await login_client.command("auth/token/create", name=token_name)
+            token = await login_client.command("auth/token/create", name=name)
             if not isinstance(token, str) or not token:
                 raise MaError("auth/token/create returned no token")
     except MaError:
@@ -148,15 +197,65 @@ async def exchange_code(
         if not claims.get("is_long_lived") and claims.get("jti"):
             await client.command("auth/token/revoke", token_id=claims["jti"])
         for row in await client.command("auth/tokens") or []:
-            if (
-                row.get("name") == token_name
-                and row.get("token_id")
-                and row.get("token_id") != new_id
-            ):
-                await client.command("auth/token/revoke", token_id=row["token_id"])
+            token_id = row.get("token_id")
+            if not token_id or token_id == new_id:
+                continue
+            own_name = row.get("name") == name
+            replaced = row.get("name") == TOKEN_NAME and token_id == previous_token_id
+            if own_name or replaced:
+                await client.command("auth/token/revoke", token_id=token_id)
     except MaError as err:
         warnings.append(f"cleanup: {err}")
-    return ExchangeResult(token=token, username=(me or {}).get("username"), warnings=warnings)
+    return ExchangeResult(
+        token=token, username=(me or {}).get("username"), warnings=warnings, created=created
+    )
+
+
+async def revoke_own_token(
+    session: aiohttp.ClientSession,
+    api_url: str,
+    token: str,
+    created: bool | None,
+    names: tuple[str, ...] = (TOKEN_NAME,),
+) -> bool:
+    """Best effort: revoke a token this integration created, using the token.
+
+    ``created`` is the flag stored with the entry; ``None`` (entries from 0.3.2
+    and older) falls back to the token's name: it is only revoked when MA lists
+    it under one of ``names``. Returns True when MA revoked it.
+    """
+    token_id = jwt_claims(token).get("jti")
+    if not token_id or created is False:
+        return False
+    client = MaClient(session, api_url, token, timeout=10)
+    try:
+        if created is None:
+            rows = await client.command("auth/tokens") or []
+            if not any(r.get("token_id") == token_id and r.get("name") in names for r in rows):
+                return False
+        await client.command("auth/token/revoke", token_id=token_id)
+    except MaError:
+        return False
+    return True
+
+
+async def revoke_login_code(session: aiohttp.ClientSession, api_url: str, code: str) -> bool:
+    """Best effort: end a short-lived MA login session with its own code.
+
+    Used when a login code arrives for a request we no longer know, so the
+    session MA created for it does not stay valid. Long-lived tokens are
+    never touched.
+    """
+    claims = jwt_claims(code)
+    if not claims.get("jti") or claims.get("is_long_lived") is not False:
+        return False
+    try:
+        await MaClient(session, api_url, code, timeout=10).command(
+            "auth/token/revoke", token_id=claims["jti"]
+        )
+    except MaError:
+        return False
+    return True
 
 
 __all__ = [
@@ -165,10 +264,15 @@ __all__ = [
     "MaAuthError",
     "NotAdminError",
     "TOKEN_NAME",
+    "WRITE_ROLES",
     "callback_url",
     "exchange_code",
+    "insecure_url",
     "jwt_claims",
     "login_url",
     "redirect_category",
+    "revoke_login_code",
+    "revoke_own_token",
     "server_info",
+    "token_name",
 ]
