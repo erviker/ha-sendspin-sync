@@ -50,6 +50,12 @@ scripts/card-e2e.sh musical   # calibration wizard in headless Chromium with a s
 node tests/js/signal-compare.mjs   # prints the signal comparison table
 ```
 
+## Icon
+
+The icon source is `assets/brand/icon.svg`. `scripts/render-icon.sh` renders it
+to `custom_components/sendspin_sync/brand/icon.png` (256 px) and `icon@2x.png`
+(512 px) and optimises them losslessly (needs nix).
+
 ## Releases
 
 1. Bump `version` in `custom_components/sendspin_sync/manifest.json` and `VERSION`

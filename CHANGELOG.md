@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- New icon: two speakers whose sound meets on one shared timeline mark. The source is `assets/brand/icon.svg`, rendered with `scripts/render-icon.sh` (Home Assistant 2026.3 or later shows icons from the integration's `brand/` folder).
+
 ## 0.3.1
 
 - Fix: a running calibration was stopped when Lovelace moved the card in the page (re-layout on rotation or column changes, common on phones). The card now only stops it if it stays detached for 15 s; a closed page is still covered by the server-side timeout.

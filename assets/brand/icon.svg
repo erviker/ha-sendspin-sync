@@ -1,0 +1,13 @@
+<!-- Sendspin Sync icon source. Two speakers whose sound meets on one shared
+     timeline mark. Render with scripts/render-icon.sh. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <g id="speaker">
+      <path d="M6 96 H30 L58 40 V216 L30 160 H6 Z" fill="#1E88E5" stroke="#1E88E5" stroke-width="12" stroke-linejoin="round"/>
+      <path d="M89.3 91.1 A60 60 0 0 1 89.3 164.9" fill="none" stroke="#1E88E5" stroke-width="22" stroke-linecap="round"/>
+    </g>
+  </defs>
+  <use href="#speaker"/>
+  <use href="#speaker" transform="matrix(-1 0 0 1 256 0)"/>
+  <rect x="119" y="0" width="18" height="256" rx="9" fill="#FFA000"/>
+</svg>
