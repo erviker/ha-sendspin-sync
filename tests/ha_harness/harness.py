@@ -230,7 +230,10 @@ async def main() -> int:
         from custom_components.sendspin_sync import async_remove_config_entry_device
         devreg = dr.async_get(hass)
         gone = devreg.async_get_or_create(config_entry_id=entry.entry_id, identifiers={("sendspin_sync", "gone-player")})
-        live = devreg.async_get_device(identifiers={("sendspin_sync", "ss_kitchen")})
+        if hasattr(devreg, "async_get_device_by_identifier"):  # HA 2026.x
+            live = devreg.async_get_device_by_identifier(("sendspin_sync", "ss_kitchen"), entry.entry_id)
+        else:  # HA 2025.1
+            live = devreg.async_get_device(identifiers={("sendspin_sync", "ss_kitchen")})
         check(await async_remove_config_entry_device(hass, entry, gone) is True, "stale device removable")
         check(live is not None and await async_remove_config_entry_device(hass, entry, live) is False, "live device protected")
 
